@@ -106,6 +106,10 @@ class MultiplexerBackend(ABC):
         """Transcripts read by the last capture, source pane's first."""
         return []
 
+    def annotates_folders(self) -> bool:
+        """Whether Ctrl-Y can review a folder, not only a file."""
+        return False
+
 
 class TmuxBackend(MultiplexerBackend):
     @property
@@ -271,27 +275,42 @@ def _has_terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def _plugin_config() -> dict:
+    """config.toml from the Herdr plugin config directory, or {} when absent or unreadable."""
+    config_dir = os.environ.get("HERDR_PLUGIN_CONFIG_DIR", "")
+    config_path = Path(config_dir) / "config.toml" if config_dir else None
+    if not (config_path and config_path.is_file()):
+        return {}
+    try:
+        import tomllib
+
+        with config_path.open("rb") as fh:
+            return tomllib.load(fh)
+    except (ModuleNotFoundError, OSError, ValueError):
+        return {}
+
+
 def open_settings() -> dict:
     """Open-behavior settings from the Herdr plugin config directory."""
     settings: dict = {"open_target": "split", "close_on_exit": False}
 
-    config_dir = os.environ.get("HERDR_PLUGIN_CONFIG_DIR", "")
-    config_path = Path(config_dir) / "config.toml" if config_dir else None
-    if config_path and config_path.is_file():
-        try:
-            import tomllib
-
-            with config_path.open("rb") as fh:
-                data = tomllib.load(fh)
-            if data.get("open_target") in ("split", "tab", "popup"):
-                settings["open_target"] = data["open_target"]
-            if isinstance(data.get("close_on_exit"), bool):
-                settings["close_on_exit"] = data["close_on_exit"]
-        except (ModuleNotFoundError, OSError, ValueError):
-            pass
+    data = _plugin_config()
+    if data.get("open_target") in ("split", "tab", "popup"):
+        settings["open_target"] = data["open_target"]
+    if isinstance(data.get("close_on_exit"), bool):
+        settings["close_on_exit"] = data["close_on_exit"]
 
     log_event("open_settings", **settings)
     return settings
+
+
+ANNOTATORS = ("plannotator", "herdr-annotate")
+
+
+def annotator_setting() -> str:
+    """Which reviewer Ctrl-Y opens under Herdr: `plannotator` (default) or `herdr-annotate`."""
+    value = _plugin_config().get("annotator")
+    return value if value in ANNOTATORS else ANNOTATORS[0]
 
 
 class HerdrBackend(MultiplexerBackend):
@@ -472,11 +491,18 @@ class HerdrBackend(MultiplexerBackend):
         )
         sys.exit(0)
 
+    def annotates_folders(self) -> bool:
+        return annotator_setting() == "herdr-annotate"
+
     def send_annotate_command(self, pane_id: str, file_path: str) -> None:
         herdr = self._herdr_bin()
-        quoted_path = shlex.quote(file_path)
         source_agent = os.environ.get("SOURCE_PANE_AGENT")
-        if source_agent is None or source_agent:
+        has_agent = source_agent is None or bool(source_agent)
+        if annotator_setting() == "herdr-annotate":
+            self._open_herdr_annotate(herdr, pane_id, file_path, has_agent)
+            return
+        quoted_path = shlex.quote(file_path)
+        if has_agent:
             command = f"/plannotator-annotate {quoted_path}"
         else:
             command = f"plannotator annotate {quoted_path}"
@@ -485,6 +511,34 @@ class HerdrBackend(MultiplexerBackend):
             check=False,
         )
         self.show_message("Plannotator annotation requested")
+
+    def _open_herdr_annotate(
+        self, herdr: str, pane_id: str, file_path: str, has_agent: bool
+    ) -> None:
+        """Open herdr-annotate's review pane beside the source pane.
+
+        With an agent in the source pane, Send delivers the review to it as its
+        next message; a shell pane gets the review without a delivery target.
+        """
+        path = Path(file_path)
+        cwd = path if path.is_dir() else path.parent
+        command = [
+            herdr, "plugin", "pane", "open",
+            "--plugin", "annotate", "--entrypoint", "doc",
+            "--placement", "split", "--direction", "right",
+            "--target-pane", pane_id, "--focus",
+            "--cwd", str(cwd),
+            "--env", f"PLANNOTATOR_TUI_FILE={file_path}",
+        ]
+        if has_agent:
+            command += ["--env", f"PLANNOTATOR_TUI_DELIVER_TO={pane_id}"]
+        result = subprocess.run(command, text=True, capture_output=True, check=False)
+        if result.returncode != 0:
+            log_event("annotate_failed", annotator="herdr-annotate", stderr=result.stderr.strip())
+            self.show_message(
+                "termscope: herdr-annotate did not open "
+                "(herdr plugin install plannotator/herdr-annotate)"
+            )
 
     def show_message(self, message: str) -> None:
         subprocess.run(
@@ -1751,7 +1805,8 @@ def _open_target(
     if mode == "default":
         open_with_default_app(resolved)
     elif mode == "annotate":
-        if resolved.is_dir() or (not resolved.exists() and "." not in parsed.path):
+        is_folder = resolved.is_dir() or (not resolved.exists() and "." not in parsed.path)
+        if is_folder and not backend.annotates_folders():
             show_message("termscope: annotate is for files only", backend)
             return
         send_annotate_command(pane_id, str(resolved), backend)

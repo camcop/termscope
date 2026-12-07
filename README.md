@@ -187,7 +187,7 @@ File picker (Television):
 | --- | --- |
 | `Enter` | Open in a new Neovim split beside the source pane or on a new tab |
 | `Ctrl-O` | Open with the default app |
-| `Ctrl-Y` | Agent pane: send `/plannotator-annotate <file>`; shell pane: run `plannotator annotate <file>` |
+| `Ctrl-Y` | Agent pane: send `/plannotator-annotate <file>`; shell pane: run `plannotator annotate <file>`. With `annotator = "herdr-annotate"` (Herdr only): open the file or folder in herdr-annotate's review pane beside the source pane |
 | `Ctrl-S` | Cycle appearance order / alphabetical sort |
 
 On a URL row, `Enter` / `Ctrl-O` open it with the default opener and `Ctrl-Y`
@@ -244,6 +244,7 @@ uses the defaults below.
 | --- | --- | --- | --- |
 | `open_target` | `split`, `tab`, `popup` | `split` | `split` opens the file beside the source pane; `tab` opens it in a new tab; `popup` opens it inside the picker popup, which closes when nvim exits. |
 | `close_on_exit` | `true`, `false` | `false` | `true` launches nvim with `exec`, so the pane closes when nvim exits. |
+| `annotator` | `plannotator`, `herdr-annotate` | `plannotator` | What `Ctrl-Y` opens. `plannotator` sends `/plannotator-annotate` to an agent pane (needs Plannotator's agent integration). `herdr-annotate` opens [herdr-annotate](https://github.com/plannotator/herdr-annotate)'s terminal review pane (needs that plugin); its Send delivers the review to the source pane's agent, and folders work too. |
 
 ```toml
 open_target = "tab"
