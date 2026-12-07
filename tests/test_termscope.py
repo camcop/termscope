@@ -2081,6 +2081,69 @@ class TestHerdrBackend(unittest.TestCase):
         self.assertEqual(command[:4], ["herdr", "pane", "run", "w1:p1"])
         self.assertEqual(command[4], "plannotator annotate /tmp/repo/src/main.py")
 
+    def _annotator_config(self, config_dir: str, value: str) -> None:
+        Path(config_dir, "config.toml").write_text(f'annotator = "{value}"\n', encoding="utf-8")
+
+    def test_annotator_setting_defaults_to_plannotator(self):
+        with patch.dict(os.environ), tempfile.TemporaryDirectory() as config_dir:
+            os.environ["HERDR_PLUGIN_CONFIG_DIR"] = config_dir
+            self.assertEqual(tfp.annotator_setting(), "plannotator")
+            self._annotator_config(config_dir, "vscode")
+            self.assertEqual(tfp.annotator_setting(), "plannotator")
+
+    def test_annotator_does_not_change_open_settings(self):
+        with tempfile.TemporaryDirectory() as config_dir:
+            self._annotator_config(config_dir, "herdr-annotate")
+            with patch.dict(os.environ, {"HERDR_PLUGIN_CONFIG_DIR": config_dir}):
+                self.assertEqual(tfp.annotator_setting(), "herdr-annotate")
+                self.assertEqual(
+                    tfp.open_settings(), {"open_target": "split", "close_on_exit": False}
+                )
+
+    def _herdr_annotate_run(self, agent: str, file_path: str, returncode: int = 0):
+        backend = tfp.HerdrBackend()
+        with tempfile.TemporaryDirectory() as config_dir:
+            self._annotator_config(config_dir, "herdr-annotate")
+            with patch.dict(
+                os.environ, {"HERDR_PLUGIN_CONFIG_DIR": config_dir, "SOURCE_PANE_AGENT": agent}
+            ), patch.object(tfp.subprocess, "run") as run, \
+                 patch.object(backend, "_herdr_bin", return_value="herdr"):
+                run.return_value = SimpleNamespace(returncode=returncode, stdout="", stderr="")
+                backend.send_annotate_command("w1:p1", file_path)
+        return run.call_args_list
+
+    def test_herdr_annotate_opens_review_pane_delivering_to_agent(self):
+        calls = self._herdr_annotate_run("claude", "/tmp/repo/docs/plan.md")
+        self.assertEqual(len(calls), 1)
+        command = calls[0].args[0]
+        self.assertEqual(command[:4], ["herdr", "plugin", "pane", "open"])
+        self.assertEqual(command[command.index("--plugin") + 1], "annotate")
+        self.assertEqual(command[command.index("--entrypoint") + 1], "doc")
+        self.assertEqual(command[command.index("--target-pane") + 1], "w1:p1")
+        self.assertEqual(command[command.index("--cwd") + 1], "/tmp/repo/docs")
+        self.assertIn("PLANNOTATOR_TUI_FILE=/tmp/repo/docs/plan.md", command)
+        self.assertIn("PLANNOTATOR_TUI_DELIVER_TO=w1:p1", command)
+        self.assertNotIn("/plannotator-annotate", " ".join(command))
+
+    def test_herdr_annotate_shell_pane_has_no_delivery_target(self):
+        command = self._herdr_annotate_run("", "/tmp/repo/docs/plan.md")[0].args[0]
+        self.assertIn("PLANNOTATOR_TUI_FILE=/tmp/repo/docs/plan.md", command)
+        self.assertFalse(any(arg.startswith("PLANNOTATOR_TUI_DELIVER_TO=") for arg in command))
+
+    def test_herdr_annotate_reports_missing_plugin(self):
+        calls = self._herdr_annotate_run("claude", "/tmp/repo/docs/plan.md", returncode=1)
+        self.assertEqual(calls[1].args[0][:3], ["herdr", "notification", "show"])
+        self.assertIn("herdr-annotate", calls[1].args[0][3])
+
+    def test_herdr_annotate_accepts_folders(self):
+        backend = tfp.HerdrBackend()
+        with tempfile.TemporaryDirectory() as config_dir:
+            with patch.dict(os.environ, {"HERDR_PLUGIN_CONFIG_DIR": config_dir}):
+                self.assertFalse(backend.annotates_folders())
+                self._annotator_config(config_dir, "herdr-annotate")
+                self.assertTrue(backend.annotates_folders())
+        self.assertFalse(tfp.TmuxBackend().annotates_folders())
+
     def test_open_settings_default_without_config(self):
         with patch.dict(os.environ), tempfile.TemporaryDirectory() as config_dir:
             os.environ["HERDR_PLUGIN_CONFIG_DIR"] = config_dir

@@ -9,7 +9,9 @@ Things to know:
 - It opens selected files with `nvim` or the configured/default opener.
 - It opens selected URLs with the configured/default opener.
 - `Ctrl-Y` in the file picker sends a `/plannotator-annotate <file>` command to
-  the source pane.
+  the source pane, or, with `annotator = "herdr-annotate"`, opens the file in
+  herdr-annotate's review pane, which can send the review to the source pane's
+  agent.
 
 If you find a vulnerability, open a private GitHub security advisory or contact
 the repository owner directly.
