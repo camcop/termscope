@@ -2328,8 +2328,15 @@ class TestHerdrBackend(unittest.TestCase):
                     tfp.open_settings(), {"open_target": "sidebar", "close_on_exit": False}
                 )
 
-    def _sidebar_run(self, plugins: list, open_link_rc: int = 0, is_file: bool = True):
-        """Run open_in_nvim_split with open_target = "sidebar" against fake herdr calls."""
+    HERDR_NVIM = [
+        {"plugin_id": "chmarax.herdr-nvim", "enabled": True, "plugin_root": "/plugins/herdr-nvim"},
+    ]
+
+    def _sidebar_run(self, plugins: list, spawn_error: bool = False, is_file: bool = True):
+        """Run open_in_nvim_split with open_target = "sidebar" against fake herdr calls.
+
+        Returns (subprocess.run calls, subprocess.Popen calls, sys.exit mock).
+        """
         backend = tfp.HerdrBackend()
         plugin_json = json.dumps({"result": {"plugins": plugins}})
         panes_json = json.dumps({"result": {"panes": [
@@ -2344,14 +2351,14 @@ class TestHerdrBackend(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout=panes_json, stderr="")
             if argv[:3] == ["herdr", "pane", "split"]:
                 return SimpleNamespace(returncode=0, stdout=split_json, stderr="")
-            if argv[-1] == "open-link":
-                return SimpleNamespace(returncode=open_link_rc, stdout="", stderr="boom")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as config_dir:
             Path(config_dir, "config.toml").write_text('open_target = "sidebar"\n', encoding="utf-8")
             with patch.dict(os.environ, {"HERDR_PLUGIN_CONFIG_DIR": config_dir}), \
                  patch.object(tfp.subprocess, "run", side_effect=fake_run) as run, \
+                 patch.object(tfp.subprocess, "Popen",
+                              side_effect=OSError("no sh") if spawn_error else None) as popen, \
                  patch.object(tfp, "_is_executable", return_value=True), \
                  patch.object(tfp.Path, "is_file", return_value=is_file), \
                  patch.object(backend, "_herdr_bin", return_value="herdr"), \
@@ -2360,61 +2367,57 @@ class TestHerdrBackend(unittest.TestCase):
                     backend.open_in_nvim_split(
                         Path("/tmp/repo/src/main.py"), "12", Path("/tmp/repo"), "w1:p1"
                     )
-        return run.call_args_list, mock_exit
+        return run.call_args_list, popen.call_args_list, mock_exit
 
-    def test_open_in_nvim_split_sidebar_runs_herdr_nvim_open_link(self):
-        calls, mock_exit = self._sidebar_run([
-            {"plugin_id": "chmarax.herdr-nvim", "enabled": True, "plugin_root": "/plugins/herdr-nvim"},
-        ])
+    @staticmethod
+    def _split_calls(calls):
+        return [c for c in calls if c.args[0][:3] == ["herdr", "pane", "split"]]
 
-        open_link = [c for c in calls if c.args[0][-1] == "open-link"]
-        self.assertEqual(len(open_link), 1)
-        self.assertEqual(open_link[0].args[0], ["/plugins/herdr-nvim/bin/herdr-nvim", "open-link"])
-        env = open_link[0].kwargs["env"]
+    def test_open_in_nvim_split_sidebar_spawns_open_link_after_the_popup(self):
+        calls, spawned, mock_exit = self._sidebar_run(self.HERDR_NVIM)
+
+        self.assertEqual(len(spawned), 1)
+        argv = spawned[0].args[0]
+        # Delayed and detached, so the popup closing does not take the focus back.
+        self.assertEqual(argv[:3], ["/bin/sh", "-c", 'sleep "$1"; exec "$2" open-link'])
+        self.assertEqual(argv[4:], [tfp.SIDEBAR_OPEN_DELAY, "/plugins/herdr-nvim/bin/herdr-nvim"])
+        self.assertTrue(spawned[0].kwargs["start_new_session"])
+        env = spawned[0].kwargs["env"]
         self.assertEqual(env["HERDR_PLUGIN_CLICKED_URL"], "/tmp/repo/src/main.py:12")
         self.assertEqual(env["HERDR_PANE_ID"], "w1:p1")
         self.assertEqual(env["HERDR_WORKSPACE_ID"], "w1")
         self.assertEqual(env["HERDR_TAB_ID"], "w1:t2")
-        self.assertFalse(any(c.args[0][:3] == ["herdr", "pane", "split"] for c in calls))
+        self.assertEqual(self._split_calls(calls), [])
         mock_exit.assert_called_once_with(0)
 
     def test_open_in_nvim_split_sidebar_without_herdr_nvim_splits(self):
-        calls, mock_exit = self._sidebar_run([])
+        calls, spawned, mock_exit = self._sidebar_run([])
 
-        self.assertFalse(any(c.args[0][-1] == "open-link" for c in calls))
-        split = [c for c in calls if c.args[0][:3] == ["herdr", "pane", "split"]]
-        self.assertEqual(len(split), 1)
+        self.assertEqual(spawned, [])
+        self.assertEqual(len(self._split_calls(calls)), 1)
         run_nvim = [c for c in calls if c.args[0][:3] == ["herdr", "pane", "run"]]
         self.assertEqual(run_nvim[0].args[0][4], "nvim +12 /tmp/repo/src/main.py")
         mock_exit.assert_called_once_with(0)
 
     def test_open_in_nvim_split_sidebar_skips_disabled_herdr_nvim(self):
-        calls, _ = self._sidebar_run([
-            {"plugin_id": "chmarax.herdr-nvim", "enabled": False, "plugin_root": "/plugins/herdr-nvim"},
-        ])
+        calls, spawned, _ = self._sidebar_run([dict(self.HERDR_NVIM[0], enabled=False)])
 
-        self.assertFalse(any(c.args[0][-1] == "open-link" for c in calls))
-        self.assertTrue(any(c.args[0][:3] == ["herdr", "pane", "split"] for c in calls))
+        self.assertEqual(spawned, [])
+        self.assertEqual(len(self._split_calls(calls)), 1)
 
     def test_open_in_nvim_split_sidebar_leaves_non_files_to_the_split(self):
         # Ctrl-E hands URLs to the same opener; herdr-nvim would drop them silently.
-        calls, mock_exit = self._sidebar_run(
-            [{"plugin_id": "chmarax.herdr-nvim", "enabled": True, "plugin_root": "/plugins/herdr-nvim"}],
-            is_file=False,
-        )
+        calls, spawned, mock_exit = self._sidebar_run(self.HERDR_NVIM, is_file=False)
 
-        self.assertFalse(any(c.args[0][-1] == "open-link" for c in calls))
-        self.assertTrue(any(c.args[0][:3] == ["herdr", "pane", "split"] for c in calls))
+        self.assertEqual(spawned, [])
+        self.assertEqual(len(self._split_calls(calls)), 1)
         mock_exit.assert_called_once_with(0)
 
-    def test_open_in_nvim_split_sidebar_failure_falls_back_to_split(self):
-        calls, mock_exit = self._sidebar_run(
-            [{"plugin_id": "chmarax.herdr-nvim", "enabled": True, "plugin_root": "/plugins/herdr-nvim"}],
-            open_link_rc=1,
-        )
+    def test_open_in_nvim_split_sidebar_spawn_failure_falls_back_to_split(self):
+        calls, spawned, mock_exit = self._sidebar_run(self.HERDR_NVIM, spawn_error=True)
 
-        self.assertTrue(any(c.args[0][-1] == "open-link" for c in calls))
-        self.assertTrue(any(c.args[0][:3] == ["herdr", "pane", "split"] for c in calls))
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(len(self._split_calls(calls)), 1)
         mock_exit.assert_called_once_with(0)
 
 

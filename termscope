@@ -306,6 +306,8 @@ def open_settings() -> dict:
 
 ANNOTATORS = ("plannotator", "herdr-annotate")
 HERDR_NVIM_PLUGIN_ID = "chmarax.herdr-nvim"
+# Seconds open-link waits, so the picker popup is gone before the sidebar takes focus.
+SIDEBAR_OPEN_DELAY = "0.2"
 
 
 def annotator_setting() -> str:
@@ -570,11 +572,23 @@ class HerdrBackend(MultiplexerBackend):
             "HERDR_WORKSPACE_ID": workspace,
             "HERDR_TAB_ID": tab,
         })
-        result = subprocess.run(
-            [binary, "open-link"], env=env, text=True, capture_output=True, check=False
-        )
-        if result.returncode != 0:
-            log_event("sidebar_failed", stderr=(result.stderr or "").strip())
+        # Run it detached and a moment later, after the picker popup has closed:
+        # herdr hands focus back to the source pane when the popup closes, which
+        # would undo the sidebar focus (herdr-nvim's own picker defers the same
+        # way, through a detached finisher). Its exit status is not seen, so only
+        # a failed spawn falls back to the split.
+        try:
+            subprocess.Popen(
+                ["/bin/sh", "-c", 'sleep "$1"; exec "$2" open-link', "sh",
+                 SIDEBAR_OPEN_DELAY, binary],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            log_event("sidebar_failed", error=str(exc))
             return False
         log_event("sidebar_opened", path=str(path), line=line, tab=tab)
         return True
