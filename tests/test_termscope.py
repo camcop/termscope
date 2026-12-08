@@ -2320,6 +2320,103 @@ class TestHerdrBackend(unittest.TestCase):
         self.assertEqual(calls[1].args[0][4], "exec nvim +12 /tmp/repo/src/main.py")
         mock_exit.assert_called_once_with(0)
 
+    def test_open_settings_accepts_sidebar(self):
+        with tempfile.TemporaryDirectory() as config_dir:
+            Path(config_dir, "config.toml").write_text('open_target = "sidebar"\n', encoding="utf-8")
+            with patch.dict(os.environ, {"HERDR_PLUGIN_CONFIG_DIR": config_dir}):
+                self.assertEqual(
+                    tfp.open_settings(), {"open_target": "sidebar", "close_on_exit": False}
+                )
+
+    def _sidebar_run(self, plugins: list, open_link_rc: int = 0, is_file: bool = True):
+        """Run open_in_nvim_split with open_target = "sidebar" against fake herdr calls."""
+        backend = tfp.HerdrBackend()
+        plugin_json = json.dumps({"result": {"plugins": plugins}})
+        panes_json = json.dumps({"result": {"panes": [
+            {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t2"},
+        ]}})
+        split_json = json.dumps({"result": {"pane": {"pane_id": "w1:p3"}}})
+
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["herdr", "plugin", "list"]:
+                return SimpleNamespace(returncode=0, stdout=plugin_json, stderr="")
+            if argv[:3] == ["herdr", "pane", "list"]:
+                return SimpleNamespace(returncode=0, stdout=panes_json, stderr="")
+            if argv[:3] == ["herdr", "pane", "split"]:
+                return SimpleNamespace(returncode=0, stdout=split_json, stderr="")
+            if argv[-1] == "open-link":
+                return SimpleNamespace(returncode=open_link_rc, stdout="", stderr="boom")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as config_dir:
+            Path(config_dir, "config.toml").write_text('open_target = "sidebar"\n', encoding="utf-8")
+            with patch.dict(os.environ, {"HERDR_PLUGIN_CONFIG_DIR": config_dir}), \
+                 patch.object(tfp.subprocess, "run", side_effect=fake_run) as run, \
+                 patch.object(tfp, "_is_executable", return_value=True), \
+                 patch.object(tfp.Path, "is_file", return_value=is_file), \
+                 patch.object(backend, "_herdr_bin", return_value="herdr"), \
+                 patch.object(tfp.sys, "exit", side_effect=SystemExit(0)) as mock_exit:
+                with self.assertRaises(SystemExit):
+                    backend.open_in_nvim_split(
+                        Path("/tmp/repo/src/main.py"), "12", Path("/tmp/repo"), "w1:p1"
+                    )
+        return run.call_args_list, mock_exit
+
+    def test_open_in_nvim_split_sidebar_runs_herdr_nvim_open_link(self):
+        calls, mock_exit = self._sidebar_run([
+            {"plugin_id": "chmarax.herdr-nvim", "enabled": True, "plugin_root": "/plugins/herdr-nvim"},
+        ])
+
+        open_link = [c for c in calls if c.args[0][-1] == "open-link"]
+        self.assertEqual(len(open_link), 1)
+        self.assertEqual(open_link[0].args[0], ["/plugins/herdr-nvim/bin/herdr-nvim", "open-link"])
+        env = open_link[0].kwargs["env"]
+        self.assertEqual(env["HERDR_PLUGIN_CLICKED_URL"], "/tmp/repo/src/main.py:12")
+        self.assertEqual(env["HERDR_PANE_ID"], "w1:p1")
+        self.assertEqual(env["HERDR_WORKSPACE_ID"], "w1")
+        self.assertEqual(env["HERDR_TAB_ID"], "w1:t2")
+        self.assertFalse(any(c.args[0][:3] == ["herdr", "pane", "split"] for c in calls))
+        mock_exit.assert_called_once_with(0)
+
+    def test_open_in_nvim_split_sidebar_without_herdr_nvim_splits(self):
+        calls, mock_exit = self._sidebar_run([])
+
+        self.assertFalse(any(c.args[0][-1] == "open-link" for c in calls))
+        split = [c for c in calls if c.args[0][:3] == ["herdr", "pane", "split"]]
+        self.assertEqual(len(split), 1)
+        run_nvim = [c for c in calls if c.args[0][:3] == ["herdr", "pane", "run"]]
+        self.assertEqual(run_nvim[0].args[0][4], "nvim +12 /tmp/repo/src/main.py")
+        mock_exit.assert_called_once_with(0)
+
+    def test_open_in_nvim_split_sidebar_skips_disabled_herdr_nvim(self):
+        calls, _ = self._sidebar_run([
+            {"plugin_id": "chmarax.herdr-nvim", "enabled": False, "plugin_root": "/plugins/herdr-nvim"},
+        ])
+
+        self.assertFalse(any(c.args[0][-1] == "open-link" for c in calls))
+        self.assertTrue(any(c.args[0][:3] == ["herdr", "pane", "split"] for c in calls))
+
+    def test_open_in_nvim_split_sidebar_leaves_non_files_to_the_split(self):
+        # Ctrl-E hands URLs to the same opener; herdr-nvim would drop them silently.
+        calls, mock_exit = self._sidebar_run(
+            [{"plugin_id": "chmarax.herdr-nvim", "enabled": True, "plugin_root": "/plugins/herdr-nvim"}],
+            is_file=False,
+        )
+
+        self.assertFalse(any(c.args[0][-1] == "open-link" for c in calls))
+        self.assertTrue(any(c.args[0][:3] == ["herdr", "pane", "split"] for c in calls))
+        mock_exit.assert_called_once_with(0)
+
+    def test_open_in_nvim_split_sidebar_failure_falls_back_to_split(self):
+        calls, mock_exit = self._sidebar_run(
+            [{"plugin_id": "chmarax.herdr-nvim", "enabled": True, "plugin_root": "/plugins/herdr-nvim"}],
+            open_link_rc=1,
+        )
+
+        self.assertTrue(any(c.args[0][-1] == "open-link" for c in calls))
+        self.assertTrue(any(c.args[0][:3] == ["herdr", "pane", "split"] for c in calls))
+        mock_exit.assert_called_once_with(0)
+
 
 @contextmanager
 def clipboard_env(platform, **env):

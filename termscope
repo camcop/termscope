@@ -295,7 +295,7 @@ def open_settings() -> dict:
     settings: dict = {"open_target": "split", "close_on_exit": False}
 
     data = _plugin_config()
-    if data.get("open_target") in ("split", "tab", "popup"):
+    if data.get("open_target") in ("split", "tab", "popup", "sidebar"):
         settings["open_target"] = data["open_target"]
     if isinstance(data.get("close_on_exit"), bool):
         settings["close_on_exit"] = data["close_on_exit"]
@@ -305,6 +305,7 @@ def open_settings() -> dict:
 
 
 ANNOTATORS = ("plannotator", "herdr-annotate")
+HERDR_NVIM_PLUGIN_ID = "chmarax.herdr-nvim"
 
 
 def annotator_setting() -> str:
@@ -441,6 +442,14 @@ class HerdrBackend(MultiplexerBackend):
         settings = open_settings()
         herdr = self._herdr_bin()
 
+        if settings["open_target"] == "sidebar":
+            # herdr-nvim opens existing files only (a URL from Ctrl-E or a
+            # directory would be a silent no-op there).
+            if path.is_file() and self._open_in_herdr_nvim_sidebar(herdr, path, line, pane_id):
+                sys.exit(0)
+            # Not a file, no herdr-nvim, or it failed: open in a split as before.
+            settings["open_target"] = "split"
+
         if settings["open_target"] == "popup" and _has_terminal():
             # The picker already runs in a Herdr popup: replace it with nvim, so
             # the file opens in that popup and the popup closes when nvim exits.
@@ -490,6 +499,85 @@ class HerdrBackend(MultiplexerBackend):
             check=False,
         )
         sys.exit(0)
+
+    def _herdr_nvim_bin(self, herdr: str) -> str | None:
+        """The installed herdr-nvim plugin's binary, or None when it is not installed."""
+        override = os.environ.get("TERMSCOPE_HERDR_NVIM_BIN")
+        if override:
+            return override if _is_executable(override) else None
+        try:
+            result = subprocess.run(
+                [herdr, "plugin", "list", "--json", "--plugin", HERDR_NVIM_PLUGIN_ID],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            plugins = json.loads(result.stdout)["result"]["plugins"]
+        except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
+            return None
+        for plugin in plugins:
+            if plugin.get("plugin_id") != HERDR_NVIM_PLUGIN_ID or not plugin.get("enabled", True):
+                continue
+            root = plugin.get("plugin_root")
+            if root:
+                candidate = str(Path(root) / "bin" / "herdr-nvim")
+                if _is_executable(candidate):
+                    return candidate
+        return None
+
+    def _pane_location(self, herdr: str, pane_id: str) -> tuple[str, str] | None:
+        """(workspace_id, tab_id) of pane_id, from `herdr pane list`."""
+        try:
+            result = subprocess.run(
+                [herdr, "pane", "list"], text=True, capture_output=True, check=False
+            )
+            panes = json.loads(result.stdout)["result"]["panes"]
+        except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
+            return None
+        for pane in panes:
+            if pane.get("pane_id") == pane_id:
+                workspace, tab = pane.get("workspace_id"), pane.get("tab_id")
+                if workspace and tab:
+                    return workspace, tab
+        return None
+
+    def _open_in_herdr_nvim_sidebar(
+        self, herdr: str, path: Path, line: str, pane_id: str
+    ) -> bool:
+        """Open path in the source tab's herdr-nvim sidebar; False when that cannot be done.
+
+        herdr-nvim has no public "open this file" command yet, so this runs the
+        `open-link` subcommand its Ctrl+click link handler uses, with the
+        environment herdr gives a link click. That opens the sidebar if needed,
+        loads the file in the tab's persistent nvim at the line, and focuses it.
+        """
+        binary = self._herdr_nvim_bin(herdr)
+        if not binary:
+            log_event("sidebar_unavailable", reason="herdr-nvim not installed")
+            return False
+        location = self._pane_location(herdr, pane_id)
+        if not location:
+            log_event("sidebar_unavailable", reason="source pane not listed", pane_id=pane_id)
+            return False
+        workspace, tab = location
+        target = f"{path}:{line}" if line else str(path)
+        env = dict(os.environ)
+        # Plugin commands get a minimal PATH; herdr-nvim shells out to nvim and herdr.
+        env["PATH"] = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", env.get("PATH", "")])
+        env.update({
+            "HERDR_PLUGIN_CLICKED_URL": target,
+            "HERDR_PANE_ID": pane_id,
+            "HERDR_WORKSPACE_ID": workspace,
+            "HERDR_TAB_ID": tab,
+        })
+        result = subprocess.run(
+            [binary, "open-link"], env=env, text=True, capture_output=True, check=False
+        )
+        if result.returncode != 0:
+            log_event("sidebar_failed", stderr=(result.stderr or "").strip())
+            return False
+        log_event("sidebar_opened", path=str(path), line=line, tab=tab)
+        return True
 
     def annotates_folders(self) -> bool:
         return annotator_setting() == "herdr-annotate"
