@@ -242,7 +242,7 @@ uses the defaults below.
 
 | Setting | Values | Default | Purpose |
 | --- | --- | --- | --- |
-| `open_target` | `split`, `tab`, `popup`, `sidebar` | `split` | `split` opens the file beside the source pane; `tab` opens it in a new tab; `popup` opens it inside the picker popup, which closes when nvim exits; `sidebar` opens it in the tab's [herdr-nvim](https://github.com/ChmaraX/herdr-nvim) sidebar (Herdr only), falling back to `split` for URLs, folders, or when herdr-nvim is not installed. |
+| `open_target` | `split`, `tab`, `popup`, `sidebar` | `split` | `split` opens the file beside the source pane; `tab` opens it in a new tab; `popup` opens it inside the picker popup, which closes when nvim exits; `sidebar` opens it in the tab's [herdr-nvim](https://github.com/ChmaraX/herdr-nvim) sidebar (Herdr only), folders included, falling back to `split` for URLs or when herdr-nvim is not installed. |
 | `close_on_exit` | `true`, `false` | `false` | `true` launches nvim with `exec`, so the pane closes when nvim exits. |
 | `annotator` | `plannotator`, `herdr-annotate` | `plannotator` | What `Ctrl-Y` opens. `plannotator` sends `/plannotator-annotate` to an agent pane (needs Plannotator's agent integration). `herdr-annotate` opens [herdr-annotate](https://github.com/plannotator/herdr-annotate)'s terminal review pane (needs that plugin); its Send delivers the review to the source pane's agent, and folders work too. |
 
@@ -318,7 +318,8 @@ when nvim exits. With `open_target = "popup"`, nvim replaces the picker inside
 its popup, and the popup closes when nvim exits; the pane layout stays as it was. With
 `open_target = "sidebar"`, the file opens in the source tab's herdr-nvim sidebar
 (opened if needed) at the line, in the same persistent nvim as herdr-nvim's own picker and
-Ctrl+click, so its annotations collect in one place. For URLs, it uses the default opener unless `TERMSCOPE_OPENER`
+Ctrl+click, so its annotations collect in one place. A folder opens in that same nvim, which shows it with
+whatever its config uses for directories (a file manager plugin, netrw). For URLs, it uses the default opener unless `TERMSCOPE_OPENER`
 is set.
 
 ## Project documentation

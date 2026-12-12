@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 import uuid
 from abc import ABC, abstractmethod
@@ -308,6 +309,41 @@ ANNOTATORS = ("plannotator", "herdr-annotate")
 HERDR_NVIM_PLUGIN_ID = "chmarax.herdr-nvim"
 # Seconds open-link waits, so the picker popup is gone before the sidebar takes focus.
 SIDEBAR_OPEN_DELAY = "0.2"
+# open-link, then focus the sidebar ourselves: $1 delay, $2 herdr-nvim, $3 python,
+# $4 this script, $5 tab id.
+SIDEBAR_OPEN_LINK_SCRIPT = 'sleep "$1"; "$2" open-link; exec "$3" "$4" sidebar-focus --tab "$5"'
+# Seconds the folder helper waits for the sidebar's nvim to answer with a UI attached.
+SIDEBAR_READY_TIMEOUT = 10.0
+SIDEBAR_READY_POLL = 0.1
+
+
+def _herdr_nvim_tab_key(tab: str) -> str:
+    """herdr-nvim's file name for a tab id (`w1:t2` -> `w1_t2`)."""
+    return tab.replace(":", "_")
+
+
+def _herdr_nvim_state_path(tab: str) -> Path:
+    """herdr-nvim's sidebar state file for tab (its `state::state_path`)."""
+    env = os.environ
+    if env.get("HERDR_NVIM_STATE_DIR"):
+        base = Path(env["HERDR_NVIM_STATE_DIR"])
+    elif env.get("XDG_STATE_HOME"):
+        base = Path(env["XDG_STATE_HOME"]) / "herdr-nvim"
+    else:
+        base = Path.home() / ".local" / "state" / "herdr-nvim"
+    return base / f"{_herdr_nvim_tab_key(tab)}.json"
+
+
+def _herdr_nvim_socket_path(tab: str) -> Path:
+    """The listen socket of tab's herdr-nvim daemon (its `registry::socket_path`)."""
+    env = os.environ
+    if env.get("HERDR_NVIM_RUNTIME_DIR"):
+        base = Path(env["HERDR_NVIM_RUNTIME_DIR"])
+    elif env.get("XDG_RUNTIME_DIR"):
+        base = Path(env["XDG_RUNTIME_DIR"]) / "herdr-nvim"
+    else:
+        base = Path(env.get("TMPDIR") or "/tmp") / "herdr-nvim"
+    return base / f"{_herdr_nvim_tab_key(tab)}.sock"
 
 
 def annotator_setting() -> str:
@@ -445,12 +481,29 @@ class HerdrBackend(MultiplexerBackend):
         herdr = self._herdr_bin()
 
         if settings["open_target"] == "sidebar":
-            # herdr-nvim opens existing files only (a URL from Ctrl-E or a
-            # directory would be a silent no-op there).
-            if path.is_file() and self._open_in_herdr_nvim_sidebar(herdr, path, line, pane_id):
-                sys.exit(0)
-            # Not a file, no herdr-nvim, or it failed: open in a split as before.
+            # herdr-nvim's open-link takes existing files only (a URL from
+            # Ctrl-E or a folder is a silent no-op there). A folder goes to the
+            # sidebar's nvim through termscope's own helper instead.
+            if isinstance(path, Path):
+                if path.is_file() and self._open_in_herdr_nvim_sidebar(herdr, path, line, pane_id):
+                    sys.exit(0)
+                if path.is_dir() and self._spawn_sidebar_folder(herdr, path, pane_path, pane_id):
+                    sys.exit(0)
+            # A URL, no herdr-nvim, or it failed: open in a split as before.
             settings["open_target"] = "split"
+
+        self._open_in_new_pane(herdr, settings, path, line, pane_path, pane_id)
+
+    def _open_in_new_pane(
+        self,
+        herdr: str,
+        settings: dict,
+        path: Path | str,
+        line: str,
+        pane_path: Path,
+        pane_id: str,
+    ) -> NoReturn:
+        """Run nvim on path in the picker popup, a new tab or a split, per settings."""
 
         if settings["open_target"] == "popup" and _has_terminal():
             # The picker already runs in a Herdr popup: replace it with nvim, so
@@ -550,8 +603,10 @@ class HerdrBackend(MultiplexerBackend):
 
         herdr-nvim has no public "open this file" command yet, so this runs the
         `open-link` subcommand its Ctrl+click link handler uses, with the
-        environment herdr gives a link click. That opens the sidebar if needed,
-        loads the file in the tab's persistent nvim at the line, and focuses it.
+        environment herdr gives a link click. That opens the sidebar if needed
+        and loads the file in the tab's persistent nvim at the line. Its own
+        focus step does nothing on herdr 0.9.5 (see `_focus_pane`), so
+        `termscope sidebar-focus` runs after it.
         """
         binary = self._herdr_nvim_bin(herdr)
         if not binary:
@@ -579,8 +634,8 @@ class HerdrBackend(MultiplexerBackend):
         # a failed spawn falls back to the split.
         try:
             subprocess.Popen(
-                ["/bin/sh", "-c", 'sleep "$1"; exec "$2" open-link', "sh",
-                 SIDEBAR_OPEN_DELAY, binary],
+                ["/bin/sh", "-c", SIDEBAR_OPEN_LINK_SCRIPT, "sh",
+                 SIDEBAR_OPEN_DELAY, binary, sys.executable, str(Path(__file__).resolve()), tab],
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -592,6 +647,207 @@ class HerdrBackend(MultiplexerBackend):
             return False
         log_event("sidebar_opened", path=str(path), line=line, tab=tab)
         return True
+
+    def _spawn_sidebar_folder(
+        self, herdr: str, folder: Path, pane_path: Path, pane_id: str
+    ) -> bool:
+        """Start the detached helper that opens folder in the tab's sidebar; False if it cannot run.
+
+        The work is several steps and must happen after the picker popup has
+        closed (see `_open_in_herdr_nvim_sidebar`), so this process hands it to
+        `termscope sidebar-folder` and exits. The helper falls back to a split
+        itself when the sidebar cannot be used.
+        """
+        binary = self._herdr_nvim_bin(herdr)
+        if not binary:
+            log_event("sidebar_unavailable", reason="herdr-nvim not installed")
+            return False
+        location = self._pane_location(herdr, pane_id)
+        if not location:
+            log_event("sidebar_unavailable", reason="source pane not listed", pane_id=pane_id)
+            return False
+        workspace, tab = location
+        argv = [
+            sys.executable, str(Path(__file__).resolve()), "sidebar-folder",
+            "--folder", str(folder),
+            "--pane-path", str(pane_path),
+            "--pane-id", pane_id,
+            "--workspace", workspace,
+            "--tab", tab,
+            "--herdr-nvim", binary,
+        ]
+        env = dict(os.environ)
+        # Plugin commands get a minimal PATH; the helper shells out to nvim and herdr.
+        env["PATH"] = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", env.get("PATH", "")])
+        try:
+            subprocess.Popen(
+                argv,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            log_event("sidebar_failed", error=str(exc))
+            return False
+        log_event("sidebar_folder_spawned", path=str(folder), tab=tab)
+        return True
+
+    def _live_sidebar_pane(self, herdr: str, tab: str) -> str | None:
+        """The pane id of tab's open herdr-nvim sidebar, or None.
+
+        Mirrors herdr-nvim's own check (`maneuver::live_open_sidebar`): its
+        state file says the sidebar is fully open, and that pane still exists.
+        """
+        try:
+            state = json.loads(_herdr_nvim_state_path(tab).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(state, dict) or state.get("phase") != "Open":
+            return None
+        sidebar = state.get("sidebar_pane")
+        if not isinstance(sidebar, str) or not sidebar:
+            return None
+        try:
+            result = subprocess.run(
+                [herdr, "pane", "list"], text=True, capture_output=True, check=False
+            )
+            panes = json.loads(result.stdout)["result"]["panes"]
+        except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
+            return None
+        return sidebar if any(pane.get("pane_id") == sidebar for pane in panes) else None
+
+    def _sidebar_nvim_ready(self, nvim: str, socket_path: Path) -> bool:
+        """Wait until the sidebar's nvim answers and has a UI attached.
+
+        A folder sent before the sidebar pane attaches would be laid out for a
+        screen that does not exist yet (the daemon starts headless).
+        """
+        deadline = time.monotonic() + SIDEBAR_READY_TIMEOUT
+        while True:
+            try:
+                result = subprocess.run(
+                    [nvim, "--headless", "--server", str(socket_path),
+                     "--remote-expr", "len(nvim_list_uis())"],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+                if result.returncode == 0 and int(result.stdout.strip() or "0") > 0:
+                    return True
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(SIDEBAR_READY_POLL)
+
+    def open_folder_in_sidebar(
+        self, herdr: str, binary: str, folder: Path, pane_id: str, workspace: str, tab: str
+    ) -> bool:
+        """Open folder in tab's herdr-nvim sidebar and focus it; False when that cannot be done.
+
+        herdr-nvim has no command for this, so the steps of its own
+        `open_in_sidebar` are repeated here: open the sidebar unless it is
+        already open (`toggle` would close an open one), hand the folder to the
+        tab's nvim over its socket, focus the sidebar pane. What nvim shows for
+        a folder is up to its config (a file manager, netrw).
+        """
+        sidebar = self._live_sidebar_pane(herdr, tab)
+        if not sidebar:
+            env = dict(os.environ)
+            env.update({
+                "HERDR_WORKSPACE_ID": workspace,
+                "HERDR_PANE_ID": pane_id,
+                # Without a cwd in the context, toggle asks herdr for the pane's.
+                "HERDR_PLUGIN_CONTEXT_JSON": json.dumps({"tab_id": tab}),
+            })
+            try:
+                result = subprocess.run(
+                    [binary, "toggle"],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                log_event("sidebar_failed", step="toggle", error=str(exc))
+                return False
+            if result.returncode != 0:
+                log_event("sidebar_failed", step="toggle", stderr=result.stderr.strip())
+                return False
+            sidebar = self._live_sidebar_pane(herdr, tab)
+            if not sidebar:
+                log_event("sidebar_failed", step="toggle", reason="no sidebar after toggle")
+                return False
+
+        nvim = _nvim_path() or "nvim"
+        socket_path = _herdr_nvim_socket_path(tab)
+        if not self._sidebar_nvim_ready(nvim, socket_path):
+            log_event("sidebar_failed", step="ready", socket=str(socket_path))
+            return False
+        try:
+            result = subprocess.run(
+                [nvim, "--headless", "--server", str(socket_path), "--remote", str(folder)],
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log_event("sidebar_failed", step="remote", error=str(exc))
+            return False
+        if result.returncode != 0:
+            log_event("sidebar_failed", step="remote", stderr=result.stderr.strip())
+            return False
+        # Best effort, as in herdr-nvim: the folder is open in the sidebar either way.
+        focused = self._focus_pane(herdr, sidebar)
+        log_event("sidebar_folder_opened", path=str(folder), tab=tab, focused=focused)
+        return True
+
+    def _focus_pane(self, herdr: str, pane: str) -> bool:
+        """Give pane the focus; False when herdr would not.
+
+        `herdr agent focus <pane>` is what herdr-nvim runs, but herdr 0.9.5
+        takes it for panes hosting an agent only (`agent_not_found` for the
+        sidebar). herdr has no focus-by-id for other panes, only "focus the
+        neighbour of X in a direction", so the fallback finds a neighbour of
+        pane and focuses back across the shared edge.
+        """
+        try:
+            result = subprocess.run(
+                [herdr, "agent", "focus", pane], text=True, capture_output=True, check=False
+            )
+            if result.returncode == 0:
+                return True
+            opposite = {"left": "right", "right": "left", "up": "down", "down": "up"}
+            for direction, back in opposite.items():
+                result = subprocess.run(
+                    [herdr, "pane", "neighbor", "--pane", pane, "--direction", direction],
+                    text=True, capture_output=True, check=False,
+                )
+                try:
+                    neighbor = json.loads(result.stdout)["result"]["neighbor"].get("neighbor_pane_id")
+                except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+                    neighbor = None
+                if not neighbor:
+                    continue
+                result = subprocess.run(
+                    [herdr, "pane", "focus", "--pane", neighbor, "--direction", back],
+                    text=True, capture_output=True, check=False,
+                )
+                try:
+                    now = json.loads(result.stdout)["result"]["focus"].get("focused_pane_id")
+                except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+                    now = None
+                if now == pane:
+                    return True
+        except OSError:
+            pass
+        log_event("sidebar_focus_failed", pane=pane)
+        return False
 
     def annotates_folders(self) -> bool:
         return annotator_setting() == "herdr-annotate"
@@ -2242,6 +2498,38 @@ def cmd_links(args: argparse.Namespace) -> None:
     open_url(selection)
 
 
+def cmd_sidebar_folder(args: argparse.Namespace) -> None:
+    """Detached helper behind `open_target = "sidebar"` for a folder (Herdr only).
+
+    Started by `HerdrBackend._spawn_sidebar_folder` as the picker exits. Waits
+    for the popup to close, then opens the folder in the tab's herdr-nvim
+    sidebar, or in a split beside the source pane when that fails.
+    """
+    backend = HerdrBackend()
+    herdr = backend._herdr_bin()
+    folder = Path(args.folder)
+    pane_path = Path(args.pane_path)
+    time.sleep(float(SIDEBAR_OPEN_DELAY))
+    if backend.open_folder_in_sidebar(
+        herdr, args.herdr_nvim, folder, args.pane_id, args.workspace, args.tab
+    ):
+        return
+    settings = open_settings()
+    settings["open_target"] = "split"
+    backend._open_in_new_pane(herdr, settings, folder, "", pane_path, args.pane_id)
+
+
+def cmd_sidebar_focus(args: argparse.Namespace) -> None:
+    """Focus the tab's open herdr-nvim sidebar, after open-link put a file in it (Herdr only)."""
+    backend = HerdrBackend()
+    herdr = backend._herdr_bin()
+    sidebar = backend._live_sidebar_pane(herdr, args.tab)
+    if sidebar:
+        backend._focus_pane(herdr, sidebar)
+    else:
+        log_event("sidebar_focus_failed", reason="no open sidebar", tab=args.tab)
+
+
 def cmd_scan(args: argparse.Namespace) -> None:
     pane_path = Path(args.pane_path) if args.pane_path else Path.cwd()
     pane_id = args.pane_id or ""
@@ -2303,6 +2591,19 @@ def main() -> None:
     links_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "auto"], default="auto")
     links_parser.add_argument("--sort", choices=["appearance", "alpha"], default=None)
 
+    # Internal: the detached half of a folder pick with open_target = "sidebar".
+    sidebar_folder_parser = subparsers.add_parser("sidebar-folder")
+    sidebar_folder_parser.add_argument("--folder", required=True)
+    sidebar_folder_parser.add_argument("--pane-path", required=True)
+    sidebar_folder_parser.add_argument("--pane-id", required=True)
+    sidebar_folder_parser.add_argument("--workspace", required=True)
+    sidebar_folder_parser.add_argument("--tab", required=True)
+    sidebar_folder_parser.add_argument("--herdr-nvim", required=True)
+
+    # Internal: runs after herdr-nvim's open-link for a file pick with open_target = "sidebar".
+    sidebar_focus_parser = subparsers.add_parser("sidebar-focus")
+    sidebar_focus_parser.add_argument("--tab", required=True)
+
     preview_parser = subparsers.add_parser("preview")
     preview_parser.add_argument("--pane-path", required=True)
     preview_parser.add_argument("target")
@@ -2318,6 +2619,10 @@ def main() -> None:
         cmd_scan(args)
     elif args.command == "links":
         cmd_links(args)
+    elif args.command == "sidebar-folder":
+        cmd_sidebar_folder(args)
+    elif args.command == "sidebar-focus":
+        cmd_sidebar_focus(args)
     elif args.command == "preview":
         try:
             target = decode_candidate(args.target)
