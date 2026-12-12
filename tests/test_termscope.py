@@ -2332,7 +2332,15 @@ class TestHerdrBackend(unittest.TestCase):
         {"plugin_id": "chmarax.herdr-nvim", "enabled": True, "plugin_root": "/plugins/herdr-nvim"},
     ]
 
-    def _sidebar_run(self, plugins: list, spawn_error: bool = False, is_file: bool = True):
+    def _sidebar_run(
+        self,
+        plugins: list,
+        spawn_error: bool = False,
+        is_file: bool = True,
+        is_dir: bool = False,
+        target: Path | str = Path("/tmp/repo/src/main.py"),
+        line: str = "12",
+    ):
         """Run open_in_nvim_split with open_target = "sidebar" against fake herdr calls.
 
         Returns (subprocess.run calls, subprocess.Popen calls, sys.exit mock).
@@ -2353,6 +2361,10 @@ class TestHerdrBackend(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout=split_json, stderr="")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
+        def fake_is_file(path):
+            # The plugin config must stay readable, or open_target is never "sidebar".
+            return path.name == "config.toml" or is_file
+
         with tempfile.TemporaryDirectory() as config_dir:
             Path(config_dir, "config.toml").write_text('open_target = "sidebar"\n', encoding="utf-8")
             with patch.dict(os.environ, {"HERDR_PLUGIN_CONFIG_DIR": config_dir}), \
@@ -2360,13 +2372,12 @@ class TestHerdrBackend(unittest.TestCase):
                  patch.object(tfp.subprocess, "Popen",
                               side_effect=OSError("no sh") if spawn_error else None) as popen, \
                  patch.object(tfp, "_is_executable", return_value=True), \
-                 patch.object(tfp.Path, "is_file", return_value=is_file), \
+                 patch.object(tfp.Path, "is_file", autospec=True, side_effect=fake_is_file), \
+                 patch.object(tfp.Path, "is_dir", return_value=is_dir), \
                  patch.object(backend, "_herdr_bin", return_value="herdr"), \
                  patch.object(tfp.sys, "exit", side_effect=SystemExit(0)) as mock_exit:
                 with self.assertRaises(SystemExit):
-                    backend.open_in_nvim_split(
-                        Path("/tmp/repo/src/main.py"), "12", Path("/tmp/repo"), "w1:p1"
-                    )
+                    backend.open_in_nvim_split(target, line, Path("/tmp/repo"), "w1:p1")
         return run.call_args_list, popen.call_args_list, mock_exit
 
     @staticmethod
@@ -2379,8 +2390,15 @@ class TestHerdrBackend(unittest.TestCase):
         self.assertEqual(len(spawned), 1)
         argv = spawned[0].args[0]
         # Delayed and detached, so the popup closing does not take the focus back.
-        self.assertEqual(argv[:3], ["/bin/sh", "-c", 'sleep "$1"; exec "$2" open-link'])
-        self.assertEqual(argv[4:], [tfp.SIDEBAR_OPEN_DELAY, "/plugins/herdr-nvim/bin/herdr-nvim"])
+        # open-link's own focus does nothing on herdr 0.9.5, so sidebar-focus follows it.
+        self.assertEqual(argv[:3], [
+            "/bin/sh", "-c",
+            'sleep "$1"; "$2" open-link; exec "$3" "$4" sidebar-focus --tab "$5"',
+        ])
+        self.assertEqual(argv[4:6], [tfp.SIDEBAR_OPEN_DELAY, "/plugins/herdr-nvim/bin/herdr-nvim"])
+        self.assertEqual(argv[6], sys.executable)
+        self.assertEqual(Path(argv[7]).name, "termscope")
+        self.assertEqual(argv[8:], ["w1:t2"])
         self.assertTrue(spawned[0].kwargs["start_new_session"])
         env = spawned[0].kwargs["env"]
         self.assertEqual(env["HERDR_PLUGIN_CLICKED_URL"], "/tmp/repo/src/main.py:12")
@@ -2419,6 +2437,322 @@ class TestHerdrBackend(unittest.TestCase):
         self.assertEqual(len(spawned), 1)
         self.assertEqual(len(self._split_calls(calls)), 1)
         mock_exit.assert_called_once_with(0)
+
+    def test_open_in_nvim_split_sidebar_url_goes_to_the_split(self):
+        # Ctrl-E passes the URL as a str, which has no is_file().
+        calls, spawned, mock_exit = self._sidebar_run(
+            self.HERDR_NVIM, target="https://example.com/issues/3", line=""
+        )
+
+        self.assertEqual(spawned, [])
+        self.assertEqual(len(self._split_calls(calls)), 1)
+        run_nvim = [c for c in calls if c.args[0][:3] == ["herdr", "pane", "run"]]
+        self.assertEqual(run_nvim[0].args[0][4], "nvim https://example.com/issues/3")
+        mock_exit.assert_called_once_with(0)
+
+    def test_open_in_nvim_split_sidebar_folder_spawns_the_helper(self):
+        calls, spawned, mock_exit = self._sidebar_run(
+            self.HERDR_NVIM, is_file=False, is_dir=True, target=Path("/tmp/repo/docs"), line=""
+        )
+
+        self.assertEqual(len(spawned), 1)
+        argv = spawned[0].args[0]
+        self.assertEqual(argv[0], sys.executable)
+        self.assertEqual(Path(argv[1]).name, "termscope")
+        self.assertEqual(argv[2:], [
+            "sidebar-folder",
+            "--folder", "/tmp/repo/docs",
+            "--pane-path", "/tmp/repo",
+            "--pane-id", "w1:p1",
+            "--workspace", "w1",
+            "--tab", "w1:t2",
+            "--herdr-nvim", "/plugins/herdr-nvim/bin/herdr-nvim",
+        ])
+        # Detached: it outlives the picker and acts once the popup has closed.
+        self.assertTrue(spawned[0].kwargs["start_new_session"])
+        self.assertEqual(self._split_calls(calls), [])
+        mock_exit.assert_called_once_with(0)
+
+    def test_open_in_nvim_split_sidebar_folder_without_herdr_nvim_splits(self):
+        calls, spawned, _ = self._sidebar_run(
+            [], is_file=False, is_dir=True, target=Path("/tmp/repo/docs"), line=""
+        )
+
+        self.assertEqual(spawned, [])
+        self.assertEqual(len(self._split_calls(calls)), 1)
+
+    def test_open_in_nvim_split_sidebar_folder_spawn_failure_falls_back_to_split(self):
+        calls, spawned, mock_exit = self._sidebar_run(
+            self.HERDR_NVIM, spawn_error=True, is_file=False, is_dir=True,
+            target=Path("/tmp/repo/docs"), line="",
+        )
+
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(len(self._split_calls(calls)), 1)
+        mock_exit.assert_called_once_with(0)
+
+    def test_herdr_nvim_paths_follow_its_directory_rules(self):
+        keep = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_NVIM_", "XDG_"))}
+        with patch.dict(os.environ, {**keep, "HOME": "/home/u", "TMPDIR": "/var/tmp/x/"}, clear=True):
+            self.assertEqual(
+                tfp._herdr_nvim_state_path("w1:t2"),
+                Path("/home/u/.local/state/herdr-nvim/w1_t2.json"),
+            )
+            self.assertEqual(
+                tfp._herdr_nvim_socket_path("w1:t2"), Path("/var/tmp/x/herdr-nvim/w1_t2.sock")
+            )
+        with patch.dict(os.environ, {"XDG_STATE_HOME": "/s", "XDG_RUNTIME_DIR": "/r"}):
+            self.assertEqual(tfp._herdr_nvim_state_path("w1:t2"), Path("/s/herdr-nvim/w1_t2.json"))
+            self.assertEqual(tfp._herdr_nvim_socket_path("w1:t2"), Path("/r/herdr-nvim/w1_t2.sock"))
+        with patch.dict(os.environ, {
+            "XDG_STATE_HOME": "/s", "XDG_RUNTIME_DIR": "/r",
+            "HERDR_NVIM_STATE_DIR": "/state", "HERDR_NVIM_RUNTIME_DIR": "/run",
+        }):
+            self.assertEqual(tfp._herdr_nvim_state_path("w1:t2"), Path("/state/w1_t2.json"))
+            self.assertEqual(tfp._herdr_nvim_socket_path("w1:t2"), Path("/run/w1_t2.sock"))
+
+    def _folder_in_sidebar(
+        self,
+        state: dict | None,
+        state_after_toggle: dict | None = None,
+        toggle_status: int = 0,
+        uis: str = "1",
+        remote_status: int = 0,
+        live_panes: tuple = ("w1:p1", "w1:p9"),
+        agent_focus_status: int = 0,
+        neighbors: dict | None = None,
+    ):
+        """Run open_folder_in_sidebar against fake herdr, herdr-nvim and nvim calls.
+
+        `state` is herdr-nvim's state file for the tab before the call (None = no
+        file); `state_after_toggle` is what its `toggle` leaves there.
+        Returns (result, subprocess.run calls).
+        """
+        backend = tfp.HerdrBackend()
+        panes_json = json.dumps({"result": {"panes": [{"pane_id": p} for p in live_panes]}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp, "state", "w1_t2.json")
+            state_file.parent.mkdir()
+            if state is not None:
+                state_file.write_text(json.dumps(state), encoding="utf-8")
+
+            def fake_run(argv, **kwargs):
+                if argv[:3] == ["herdr", "pane", "list"]:
+                    return SimpleNamespace(returncode=0, stdout=panes_json, stderr="")
+                if argv[1:] == ["toggle"]:
+                    if state_after_toggle is not None:
+                        state_file.write_text(json.dumps(state_after_toggle), encoding="utf-8")
+                    return SimpleNamespace(returncode=toggle_status, stdout="", stderr="boom")
+                if "--remote-expr" in argv:
+                    return SimpleNamespace(returncode=0, stdout=uis + "\n", stderr="")
+                if "--remote" in argv:
+                    return SimpleNamespace(returncode=remote_status, stdout="", stderr="")
+                if argv[:3] == ["herdr", "agent", "focus"]:
+                    return SimpleNamespace(returncode=agent_focus_status, stdout="", stderr="")
+                if argv[:3] == ["herdr", "pane", "neighbor"]:
+                    found = (neighbors or {}).get(argv[argv.index("--direction") + 1])
+                    body = {"pane_id": argv[argv.index("--pane") + 1]}
+                    if found:
+                        body["neighbor_pane_id"] = found[0]
+                    return SimpleNamespace(
+                        returncode=0, stdout=json.dumps({"result": {"neighbor": body}}), stderr=""
+                    )
+                if argv[:3] == ["herdr", "pane", "focus"]:
+                    # Focusing back across the edge lands on whatever pane is there.
+                    start = argv[argv.index("--pane") + 1]
+                    landed = next(
+                        (f[1] for f in (neighbors or {}).values() if f and f[0] == start), start
+                    )
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"result": {"focus": {"focused_pane_id": landed}}}),
+                        stderr="",
+                    )
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            env = {
+                "HERDR_NVIM_STATE_DIR": str(state_file.parent),
+                "HERDR_NVIM_RUNTIME_DIR": "/run/herdr-nvim",
+            }
+            with patch.dict(os.environ, env), \
+                 patch.object(tfp.subprocess, "run", side_effect=fake_run) as run, \
+                 patch.object(tfp, "_nvim_path", return_value="nvim"), \
+                 patch.object(tfp, "SIDEBAR_READY_TIMEOUT", 0.0):
+                result = backend.open_folder_in_sidebar(
+                    "herdr", "/plugins/herdr-nvim/bin/herdr-nvim",
+                    Path("/tmp/repo/docs"), "w1:p1", "w1", "w1:t2",
+                )
+        return result, run.call_args_list
+
+    OPEN_SIDEBAR = {"phase": "Open", "tab": "w1:t2", "sidebar_pane": "w1:p9"}
+
+    @staticmethod
+    def _argvs(calls, *needle):
+        return [c.args[0] for c in calls if all(word in c.args[0] for word in needle)]
+
+    def test_open_folder_in_sidebar_uses_an_open_sidebar(self):
+        result, calls = self._folder_in_sidebar(self.OPEN_SIDEBAR)
+
+        self.assertTrue(result)
+        # toggle would close the sidebar that is already open.
+        self.assertEqual(self._argvs(calls, "toggle"), [])
+        self.assertEqual(self._argvs(calls, "--remote"), [
+            ["nvim", "--headless", "--server", "/run/herdr-nvim/w1_t2.sock",
+             "--remote", "/tmp/repo/docs"],
+        ])
+        self.assertEqual(calls[-1].args[0], ["herdr", "agent", "focus", "w1:p9"])
+
+    def test_open_folder_in_sidebar_opens_a_closed_sidebar_first(self):
+        result, calls = self._folder_in_sidebar(None, state_after_toggle=self.OPEN_SIDEBAR)
+
+        self.assertTrue(result)
+        toggles = [c for c in calls if c.args[0][1:] == ["toggle"]]
+        self.assertEqual(len(toggles), 1)
+        self.assertEqual(toggles[0].args[0][0], "/plugins/herdr-nvim/bin/herdr-nvim")
+        env = toggles[0].kwargs["env"]
+        self.assertEqual(env["HERDR_WORKSPACE_ID"], "w1")
+        self.assertEqual(env["HERDR_PANE_ID"], "w1:p1")
+        self.assertEqual(json.loads(env["HERDR_PLUGIN_CONTEXT_JSON"]), {"tab_id": "w1:t2"})
+        self.assertEqual(len(self._argvs(calls, "--remote")), 1)
+        self.assertEqual(calls[-1].args[0], ["herdr", "agent", "focus", "w1:p9"])
+
+    def test_open_folder_in_sidebar_treats_a_dead_or_half_open_sidebar_as_closed(self):
+        # The recorded pane is gone: toggle reopens it.
+        result, calls = self._folder_in_sidebar(
+            self.OPEN_SIDEBAR,
+            state_after_toggle=dict(self.OPEN_SIDEBAR, sidebar_pane="w1:pA"),
+            live_panes=("w1:p1", "w1:pA"),
+        )
+        self.assertTrue(result)
+        self.assertEqual(len(self._argvs(calls, "toggle")), 1)
+        self.assertEqual(calls[-1].args[0], ["herdr", "agent", "focus", "w1:pA"])
+
+        # Mid-open (herdr-nvim's Evacuating checkpoint) is not an open sidebar either.
+        result, calls = self._folder_in_sidebar(
+            dict(self.OPEN_SIDEBAR, phase="Evacuating"), state_after_toggle=self.OPEN_SIDEBAR
+        )
+        self.assertTrue(result)
+        self.assertEqual(len(self._argvs(calls, "toggle")), 1)
+
+    def test_open_folder_in_sidebar_fails_when_toggle_does(self):
+        result, calls = self._folder_in_sidebar(None, toggle_status=1)
+        self.assertFalse(result)
+        self.assertEqual(self._argvs(calls, "--remote"), [])
+
+        # toggle "succeeded" but left no sidebar behind.
+        result, calls = self._folder_in_sidebar(None)
+        self.assertFalse(result)
+        self.assertEqual(self._argvs(calls, "--remote"), [])
+
+    def test_open_folder_in_sidebar_waits_for_an_attached_ui(self):
+        # The daemon answers but no sidebar UI is attached yet.
+        result, calls = self._folder_in_sidebar(self.OPEN_SIDEBAR, uis="0")
+
+        self.assertFalse(result)
+        self.assertEqual(self._argvs(calls, "--remote"), [])
+        self.assertEqual(self._argvs(calls, "agent", "focus"), [])
+
+    def test_open_folder_in_sidebar_focuses_a_non_agent_pane_through_its_neighbour(self):
+        # herdr 0.9.5 refuses `agent focus` for the sidebar (agent_not_found).
+        # The sidebar's left neighbour is the source pane; focusing right from
+        # there lands back on the sidebar.
+        result, calls = self._folder_in_sidebar(
+            self.OPEN_SIDEBAR, agent_focus_status=1, neighbors={"left": ("w1:p1", "w1:p9")}
+        )
+
+        self.assertTrue(result)
+        self.assertEqual(self._argvs(calls, "pane", "focus"), [
+            ["herdr", "pane", "focus", "--pane", "w1:p1", "--direction", "right"],
+        ])
+
+    def test_open_folder_in_sidebar_tries_the_next_edge_when_focus_lands_elsewhere(self):
+        # Going back right from the left neighbour lands on another pane; the
+        # pane above the sidebar does lead back to it.
+        result, calls = self._folder_in_sidebar(
+            self.OPEN_SIDEBAR, agent_focus_status=1,
+            neighbors={"left": ("w1:p1", "w1:p7"), "up": ("w1:p4", "w1:p9")},
+        )
+
+        self.assertTrue(result)
+        self.assertEqual(self._argvs(calls, "pane", "focus")[-1],
+                         ["herdr", "pane", "focus", "--pane", "w1:p4", "--direction", "down"])
+
+    def test_open_folder_in_sidebar_still_succeeds_when_nothing_can_focus(self):
+        # The folder is open in the sidebar either way.
+        result, calls = self._folder_in_sidebar(self.OPEN_SIDEBAR, agent_focus_status=1)
+
+        self.assertTrue(result)
+        self.assertEqual(self._argvs(calls, "pane", "focus"), [])
+
+    def test_open_folder_in_sidebar_fails_when_nvim_rejects_the_folder(self):
+        result, calls = self._folder_in_sidebar(self.OPEN_SIDEBAR, remote_status=1)
+
+        self.assertFalse(result)
+        self.assertEqual(self._argvs(calls, "agent", "focus"), [])
+
+    def test_sidebar_focus_command_focuses_the_open_sidebar(self):
+        with patch.object(tfp.HerdrBackend, "_herdr_bin", return_value="herdr"), \
+             patch.object(tfp.HerdrBackend, "_live_sidebar_pane", return_value="w1:p9") as live, \
+             patch.object(tfp.HerdrBackend, "_focus_pane", return_value=True) as focus:
+            tfp.cmd_sidebar_focus(SimpleNamespace(tab="w1:t2"))
+
+        live.assert_called_once_with("herdr", "w1:t2")
+        focus.assert_called_once_with("herdr", "w1:p9")
+
+    def test_sidebar_focus_command_does_nothing_without_a_sidebar(self):
+        with patch.object(tfp.HerdrBackend, "_herdr_bin", return_value="herdr"), \
+             patch.object(tfp.HerdrBackend, "_live_sidebar_pane", return_value=None), \
+             patch.object(tfp.HerdrBackend, "_focus_pane") as focus:
+            tfp.cmd_sidebar_focus(SimpleNamespace(tab="w1:t2"))
+
+        focus.assert_not_called()
+
+    def _sidebar_folder_command(self, opened: bool):
+        args = SimpleNamespace(
+            folder="/tmp/repo/docs", pane_path="/tmp/repo", pane_id="w1:p1",
+            workspace="w1", tab="w1:t2", herdr_nvim="/plugins/herdr-nvim/bin/herdr-nvim",
+        )
+        split_json = json.dumps({"result": {"pane": {"pane_id": "w1:p3"}}})
+
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["herdr", "pane", "split"]:
+                return SimpleNamespace(returncode=0, stdout=split_json, stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as config_dir:
+            Path(config_dir, "config.toml").write_text('open_target = "sidebar"\n', encoding="utf-8")
+            with patch.dict(os.environ, {"HERDR_PLUGIN_CONFIG_DIR": config_dir}), \
+                 patch.object(tfp.subprocess, "run", side_effect=fake_run) as run, \
+                 patch.object(tfp.time, "sleep") as sleep, \
+                 patch.object(tfp.HerdrBackend, "_herdr_bin", return_value="herdr"), \
+                 patch.object(tfp.HerdrBackend, "open_folder_in_sidebar",
+                              return_value=opened) as open_folder, \
+                 patch.object(tfp.sys, "exit", side_effect=SystemExit(0)):
+                try:
+                    tfp.cmd_sidebar_folder(args)
+                except SystemExit:
+                    pass
+        return run.call_args_list, open_folder, sleep
+
+    def test_sidebar_folder_command_opens_after_the_popup_closes(self):
+        calls, open_folder, sleep = self._sidebar_folder_command(opened=True)
+
+        sleep.assert_called_once_with(float(tfp.SIDEBAR_OPEN_DELAY))
+        open_folder.assert_called_once_with(
+            "herdr", "/plugins/herdr-nvim/bin/herdr-nvim",
+            Path("/tmp/repo/docs"), "w1:p1", "w1", "w1:t2",
+        )
+        self.assertEqual(self._split_calls(calls), [])
+
+    def test_sidebar_folder_command_falls_back_to_a_split(self):
+        calls, _, _ = self._sidebar_folder_command(opened=False)
+
+        splits = self._split_calls(calls)
+        self.assertEqual(len(splits), 1)
+        self.assertEqual(splits[0].args[0][3], "w1:p1")
+        run_nvim = [c for c in calls if c.args[0][:3] == ["herdr", "pane", "run"]]
+        self.assertEqual(run_nvim[0].args[0][3:], ["w1:p3", "nvim /tmp/repo/docs"])
 
 
 @contextmanager
