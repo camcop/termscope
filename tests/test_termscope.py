@@ -1965,6 +1965,54 @@ class TestBackendDetection(unittest.TestCase):
     def test_empty_defaults_to_tmux(self):
         self.assertIsInstance(tfp.detect_backend(""), tfp.TmuxBackend)
 
+    def test_rex_block_id(self):
+        self.assertIsInstance(
+            tfp.detect_backend("block:01a27e43-fa53-72a3-b045-43090a74e09d"), tfp.RexBackend
+        )
+
+    def test_rex_by_name(self):
+        self.assertIsInstance(tfp.choose_backend("rex", "%1"), tfp.RexBackend)
+
+
+class TestRexBackend(unittest.TestCase):
+    def _run(self, returncode=0, stdout=""):
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
+
+    def test_capture_returns_the_scripts_text(self):
+        backend = tfp.RexBackend()
+        with patch.object(tfp.subprocess, "run", return_value=self._run(stdout='"a.py\\nb.py"')) as run:
+            self.assertEqual(backend.capture_pane_text("block:src"), "a.py\nb.py")
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[1:3], ["do", "-e"])
+        self.assertEqual(json.loads(argv[argv.index("--args") + 1])["pane"], "block:src")
+
+    def test_capture_failure_is_empty(self):
+        backend = tfp.RexBackend()
+        with patch.object(tfp.subprocess, "run", return_value=self._run(returncode=1)):
+            self.assertEqual(backend.capture_pane_text("block:src"), "")
+
+    def test_sidebar_target_asks_the_rex_action(self):
+        backend = tfp.RexBackend()
+        with tempfile.NamedTemporaryFile(suffix=".py") as fh, \
+                patch.object(tfp, "open_settings", return_value={"open_target": "sidebar", "close_on_exit": False}), \
+                patch.object(tfp.subprocess, "run", return_value=self._run()) as run, \
+                self.assertRaises(SystemExit) as exited:
+            backend.open_in_nvim_split(Path(fh.name), "12", Path("/tmp"), "block:src")
+        self.assertEqual(exited.exception.code, 0)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[1:3], ["do", "nvim_sidebar"])
+        args = json.loads(argv[argv.index("--args") + 1])
+        self.assertEqual(args, {"mode": "show", "block": "block:src", "file": fh.name, "line": 12})
+
+    def test_split_target_execs_rex_split(self):
+        backend = tfp.RexBackend()
+        with patch.object(tfp, "open_settings", return_value={"open_target": "split", "close_on_exit": False}), \
+                patch.object(tfp.os, "execvp") as execvp:
+            backend.open_in_nvim_split(Path("/tmp/x.py"), "", Path("/tmp"), "block:src")
+        argv = execvp.call_args.args[1]
+        self.assertEqual(argv[1:4], ["split", "-b", "block:src"])
+        self.assertEqual(argv[-2:], ["nvim", "/tmp/x.py"])
+
 
 class TestHerdrBackend(unittest.TestCase):
     def test_resolve_source_pane_path_parses_cwd(self):

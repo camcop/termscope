@@ -905,8 +905,116 @@ class HerdrBackend(MultiplexerBackend):
         )
 
 
+# Lua run by `rex do`: the visible screen of every placed terminal in the
+# source pane's tab, the source pane's first, leaving out the picker's own pane.
+REX_CAPTURE_LUA = r"""
+local src, skip = rex.args.pane, rex.args.skip
+local list = rex.session.list_blocks{}
+local window
+for _, b in ipairs((list and list.blocks) or {}) do
+  if b.block_id == src then window = b.window_id end
+end
+local order = { src }
+for _, b in ipairs((list and list.blocks) or {}) do
+  if b.window_id == window and b.placement == "placed"
+      and b.block_id ~= src and b.block_id ~= skip
+      and b.creator_name == "com.superlogical.terminal" then
+    order[#order + 1] = b.block_id
+  end
+end
+local texts = {}
+for _, id in ipairs(order) do
+  local r = rex.block.call("com.superlogical.terminal", "format", {
+    block_id = id, format = "text", trim = true, unwrap = true,
+    area = { from = { tag = "active", x = 0, y = 0 } },
+  })
+  if r and r.content then texts[#texts + 1] = r.content end
+end
+return table.concat(texts, "\n")
+"""
+
+
+class RexBackend(MultiplexerBackend):
+    """Rex (superlogical.com/rex): panes are blocks, tabs are windows.
+
+    Rex has no plugin popups, so the picker runs in a floating layer that the
+    Rex config opens (its `termscope` action) and passes --pane-id: the source
+    block. `open_target = "sidebar"` goes to the Rex config's `nvim_sidebar`
+    action, the tab's sidebar nvim; without that action, a split.
+    """
+
+    @property
+    def name(self) -> str:
+        return "rex"
+
+    def _rex_bin(self) -> str:
+        bin_dir = os.environ.get("REX_BIN_DIR")
+        if bin_dir and (Path(bin_dir) / "rex").is_file():
+            return str(Path(bin_dir) / "rex")
+        return shutil.which("rex") or "rex"
+
+    def resolve_source_pane_path(self, pane_path: Path, pane_id: str) -> Path:
+        # The Rex action passes the source pane's live directory.
+        return pane_path
+
+    def capture_pane_text(self, pane_id: str) -> str:
+        args = {"pane": pane_id, "skip": os.environ.get("REX_BLOCK", "")}
+        result = subprocess.run(
+            [self._rex_bin(), "do", "-e", REX_CAPTURE_LUA, "--args", json.dumps(args), "--json"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            log_event("capture_failed", backend="rex", reason=result.stderr.strip())
+            return ""
+        try:
+            text = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return ""
+        return text if isinstance(text, str) else ""
+
+    def open_in_nvim_split(
+        self, path: Path, line: str, pane_path: Path, pane_id: str
+    ) -> NoReturn:
+        rex = self._rex_bin()
+        target = str(path)
+        line_no = int(line) if str(line).isdigit() else 0
+        settings = open_settings()
+        if settings["open_target"] == "sidebar" and Path(target).exists():
+            args = {"mode": "show", "block": pane_id, "file": target}
+            if line_no:
+                args["line"] = line_no
+            result = subprocess.run(
+                [rex, "do", "nvim_sidebar", "--args", json.dumps(args)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if result.returncode == 0:
+                sys.exit(0)
+            log_event("sidebar_open_failed", backend="rex", reason=result.stderr.strip())
+        nvim = ["nvim", f"+{line_no}", target] if line_no else ["nvim", target]
+        if settings["open_target"] == "tab":
+            cmd = [rex, "run", "-c", str(pane_path), "--", *nvim]
+        else:
+            cmd = [rex, "split", "-b", pane_id, "--split=right", "-c", str(pane_path), "--", *nvim]
+        os.execvp(cmd[0], cmd)
+
+    def send_annotate_command(self, pane_id: str, file_path: str) -> None:
+        self.show_message("termscope: annotate isn't available in Rex")
+
+    def show_message(self, message: str) -> None:
+        # Rex has no notification command; the picker's layer closes on exit,
+        # so leave the message in the log as well as on stderr.
+        log_event("message", backend="rex", message=message)
+        print(message, file=sys.stderr)
+
+
 def detect_backend(pane_id: str) -> MultiplexerBackend:
     """Pick a backend from the pane id shape."""
+    if pane_id.startswith("block:"):
+        return RexBackend()
     if pane_id and re.match(r"^(?:w[0-9A-Za-z]+:p[0-9A-Za-z]+|\d+-\d+)$", pane_id):
         return HerdrBackend()
     return TmuxBackend()
@@ -917,6 +1025,8 @@ def choose_backend(multiplexer: str, pane_id: str) -> MultiplexerBackend:
         return TmuxBackend()
     if multiplexer == "herdr":
         return HerdrBackend()
+    if multiplexer == "rex":
+        return RexBackend()
     return detect_backend(pane_id)
 
 
@@ -2570,25 +2680,25 @@ def main() -> None:
     pick_parser = subparsers.add_parser("pick")
     pick_parser.add_argument("--pane-path", required=True)
     pick_parser.add_argument("--pane-id", required=True)
-    pick_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "auto"], default="auto")
+    pick_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "rex", "auto"], default="auto")
     pick_parser.add_argument("--sort", choices=["appearance", "alpha"], default=None)
 
     open_parser = subparsers.add_parser("open")
     open_parser.add_argument("--mode", choices=["nvim", "default"], required=True)
     open_parser.add_argument("--pane-path", required=True)
     open_parser.add_argument("--pane-id", required=True)
-    open_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "auto"], default="auto")
+    open_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "rex", "auto"], default="auto")
 
     scan_parser = subparsers.add_parser("scan")
     scan_parser.add_argument("--pane-path", required=True)
     scan_parser.add_argument("--pane-id", required=True)
-    scan_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "auto"], default="auto")
+    scan_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "rex", "auto"], default="auto")
     scan_parser.add_argument("--sort", choices=["appearance", "alpha"], default=None)
 
     links_parser = subparsers.add_parser("links")
     links_parser.add_argument("--pane-path", required=True)
     links_parser.add_argument("--pane-id", required=True)
-    links_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "auto"], default="auto")
+    links_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "rex", "auto"], default="auto")
     links_parser.add_argument("--sort", choices=["appearance", "alpha"], default=None)
 
     # Internal: the detached half of a folder pick with open_target = "sidebar".

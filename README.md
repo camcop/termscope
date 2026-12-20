@@ -231,7 +231,44 @@ In tmux copy-mode these bindings preserve the scrolled viewport instead of
 jumping back to the live bottom of the pane. Reload tmux config after editing
 (`tmux source-file ~/.tmux.conf`, or your config path).
 
-The script also accepts `--multiplexer tmux|herdr|auto` (default `auto`).
+The script also accepts `--multiplexer tmux|herdr|rex|auto` (default `auto`).
+
+## Rex usage
+
+In [Rex](https://www.superlogical.com/rex), a custom action in `init.lua` opens
+the picker in a floating layer over the tab. Pass the focused block as
+`--pane-id`; `auto` picks the Rex backend from its `block:` prefix. The picker
+reads the visible screen of every pane in that block's tab.
+
+```lua
+rex.action{
+  name = "termscope",
+  title = "termscope",
+  args = { links = "boolean?" },
+  run = function(ctx, args)
+    local cwd = rex.block.call("com.superlogical.terminal", "process",
+      { block_id = ctx.block_id }).foreground.cwd
+    rex.session.new_layer{
+      bounds = { 0.1, 0.1, 0.8, 0.8 }, focus = true,
+      layout = { block = { flavor = "com.superlogical.terminal.shell", options = {
+        command = { "python3", "/path/to/termscope/termscope", args.links and "links" or "pick",
+          "--pane-path", cwd, "--pane-id", ctx.block_id },
+        cwd = cwd,
+      } } },
+    }
+  end,
+}
+rex.bind("ctrl+space>space", "termscope")
+rex.bind("ctrl+space>u", "termscope", { links = true })
+```
+
+Files open in an nvim split beside the source pane (`open_target = "tab"`: a
+new tab). With `open_target = "sidebar"`, termscope runs the config's
+`nvim_sidebar` action (`rex do nvim_sidebar mode=show block=... file=...
+line=...`) to open the file in the tab's sidebar nvim, and falls back to a
+split without it. Set `HERDR_PLUGIN_CONFIG_DIR` in the layer's `env` to the
+folder holding `config.toml` for those settings. Ctrl-Y (annotate) isn't
+available in Rex.
 
 ## Configuration
 
