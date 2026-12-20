@@ -2000,7 +2000,7 @@ class TestRexBackend(unittest.TestCase):
             backend.open_in_nvim_split(Path(fh.name), "12", Path("/tmp"), "block:src")
         self.assertEqual(exited.exception.code, 0)
         argv = run.call_args.args[0]
-        self.assertEqual(argv[1:3], ["do", "nvim_sidebar"])
+        self.assertEqual(argv[1:5], ["do", "-s", "block:src", "nvim_sidebar"])
         args = json.loads(argv[argv.index("--args") + 1])
         self.assertEqual(args, {"mode": "show", "block": "block:src", "file": fh.name, "line": 12})
 

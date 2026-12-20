@@ -986,7 +986,8 @@ class RexBackend(MultiplexerBackend):
             if line_no:
                 args["line"] = line_no
             result = subprocess.run(
-                [rex, "do", "nvim_sidebar", "--args", json.dumps(args)],
+                # A block's full ID also names its session.
+                [rex, "do", "-s", pane_id, "nvim_sidebar", "--args", json.dumps(args)],
                 text=True,
                 capture_output=True,
                 check=False,
