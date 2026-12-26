@@ -146,6 +146,22 @@ class TestHerdrWrapper(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "ui_busy"):
                 wrapper.open_popup("picker")
 
+    def test_last_reply_runs_without_a_popup(self):
+        pane = json.dumps({"result": {"pane": {"cwd": "/tmp/repo"}}})
+        responses = [
+            SimpleNamespace(returncode=0, stdout=pane, stderr=""),
+            SimpleNamespace(returncode=0),
+        ]
+        env = {"HERDR_PANE_ID": "1-1", "HERDR_PLUGIN_ROOT": str(ROOT)}
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(wrapper.sys, "argv", ["termscope_herdr.py", "--last-reply"]), \
+             patch.object(wrapper.subprocess, "run", side_effect=responses) as run:
+            wrapper.main()
+
+        command = run.call_args.args[0]
+        self.assertEqual(command[1:], [str(ROOT / "termscope"), "last-reply", "--pane-path", "/tmp/repo",
+                                       "--pane-id", "1-1", "--multiplexer", "herdr"])
+
     def test_popup_runs_shared_television_picker(self):
         env = {
             "SOURCE_PANE_ID": "1-1",

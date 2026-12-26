@@ -136,6 +136,12 @@ key = "ctrl+e"
 type = "plugin_action"
 command = "termscope.open-links"
 description = "visible-screen link picker"
+
+[[keys.command]]
+key = "prefix+shift+o"
+type = "plugin_action"
+command = "termscope.last-reply"
+description = "open the agent's last reply in nvim"
 ```
 
 Reload config:
@@ -208,6 +214,20 @@ Link picker:
 | `Ctrl-Y` | Copy URL, or send OSC 52 to the terminal |
 | `Ctrl-S` | Cycle appearance order / alphabetical sort |
 
+### The agent's last reply
+
+`termscope.last-reply` saves the agent's latest message to a Markdown file and
+opens it in nvim like a picked file, so with `open_target = "sidebar"` you can
+comment on it there with herdr-nvim. It reads the agent's own session transcript
+(Claude Code, pi or Codex), not the screen, so the Markdown is as the agent wrote
+it and a reply longer than the screen is complete. While the agent is working you
+get its latest message so far.
+
+It takes the focused pane's agent. From any other pane, such as the sidebar, it
+takes the agent in the tab that wrote last. The files are in
+`~/.cache/termscope/replies/`, one per reply; the newest 50 are kept. Herdr and
+Rex only: tmux doesn't say which session a pane's agent has.
+
 ## tmux usage
 
 After the [tmux install](#tmux) steps, set `@termscope` to the absolute path of
@@ -266,7 +286,8 @@ Files open in an nvim split beside the source pane (`open_target = "tab"`: a
 new tab). With `open_target = "sidebar"`, termscope runs the config's
 `nvim_sidebar` action (`rex do nvim_sidebar mode=show block=... file=...
 line=...`) to open the file in the tab's sidebar nvim, and falls back to a
-split without it. Set `HERDR_PLUGIN_CONFIG_DIR` in the layer's `env` to the
+split without it. `last-reply` in place of `pick` opens the agent's last reply
+(see [The agent's last reply](#the-agents-last-reply)). Set `HERDR_PLUGIN_CONFIG_DIR` in the layer's `env` to the
 folder holding `config.toml` for those settings. Ctrl-Y (annotate) isn't
 available in Rex.
 

@@ -124,6 +124,19 @@ def open_popup(entrypoint: str) -> None:
         raise SystemExit(f"termscope: popup launch failed: {detail}")
 
 
+def open_last_reply() -> None:
+    """Open the agent's last reply; there is nothing to pick, so no popup."""
+    pane_id, cwd, _ = get_source_pane()
+    script = os.path.join(plugin_root(), "termscope")
+    result = subprocess.run(
+        [sys.executable, script, "last-reply",
+         "--pane-path", cwd, "--pane-id", pane_id, "--multiplexer", "herdr"],
+        check=False,
+    )
+    if result.returncode != 0:
+        raise SystemExit(result.returncode)
+
+
 def run_picker(subcommand: str) -> None:
     pane_id = os.environ.get("SOURCE_PANE_ID")
     cwd = os.environ.get("SOURCE_PANE_CWD")
@@ -158,6 +171,8 @@ def main() -> None:
         open_popup("picker")
     elif "--open-links-pane" in args:
         open_popup("link-picker")
+    elif "--last-reply" in args:
+        open_last_reply()
     elif "--links" in args:
         run_picker("links")
     else:

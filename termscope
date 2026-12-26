@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -102,6 +103,10 @@ class MultiplexerBackend(ABC):
     def show_message(self, message: str) -> None:
         """Show a short, non-blocking message to the user."""
         ...
+
+    def agent_sessions(self, pane_id: str) -> list[tuple[str, dict]]:
+        """(pane id, agent session) for each agent in pane_id's tab, pane_id's own first."""
+        return []
 
     def agent_transcripts(self) -> list[str]:
         """Transcripts read by the last capture, source pane's first."""
@@ -398,6 +403,13 @@ class HerdrBackend(MultiplexerBackend):
     def capture_pane_text(self, pane_id: str) -> str:
         self._transcripts: list[str] = []
         return "\n".join(self._read_pane(pane) for pane in self._tab_panes(pane_id))
+
+    def agent_sessions(self, pane_id: str) -> list[tuple[str, dict]]:
+        return [
+            (pane["pane_id"], pane["agent_session"])
+            for pane in self._tab_panes(pane_id)
+            if isinstance(pane.get("agent_session"), dict)
+        ]
 
     def _read_pane(self, pane: dict) -> str:
         return self._rejoin_with_transcript(
@@ -982,22 +994,6 @@ class RexBackend(MultiplexerBackend):
         return pane_path
 
     def capture_pane_text(self, pane_id: str) -> str:
-        args = {"pane": pane_id, "skip": os.environ.get("REX_BLOCK", "")}
-        result = subprocess.run(
-            [self._rex_bin(), "do", "-e", REX_CAPTURE_LUA, "--args", json.dumps(args), "--json"],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if result.returncode != 0:
-            log_event("capture_failed", backend="rex", reason=result.stderr.strip())
-            return ""
-        try:
-            panes = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            return ""
-        if not isinstance(panes, list):
-            return ""  # Rex encodes an empty Lua table as {}
         self._transcripts = []
         return "\n".join(
             self._rejoin_with_transcript(
@@ -1005,8 +1001,35 @@ class RexBackend(MultiplexerBackend):
                 rex_agent_session(pane.get("program"), pane.get("command")),
                 pane.get("id"),
             )
-            for pane in panes
+            for pane in self._tab_panes(pane_id)
         )
+
+    def agent_sessions(self, pane_id: str) -> list[tuple[str, dict]]:
+        sessions = (
+            (pane["id"], rex_agent_session(pane.get("program"), pane.get("command")))
+            for pane in self._tab_panes(pane_id)
+        )
+        return [(block, session) for block, session in sessions if session]
+
+    def _tab_panes(self, pane_id: str) -> list[dict]:
+        """The terminals in pane_id's tab as REX_CAPTURE_LUA returns them, pane_id's first."""
+        args = {"pane": pane_id, "skip": os.environ.get("REX_BLOCK", "")}
+        result = subprocess.run(
+            # A block's full ID also names its session.
+            [self._rex_bin(), "do", "-e", REX_CAPTURE_LUA, "-s", pane_id,
+             "--args", json.dumps(args), "--json"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            log_event("capture_failed", backend="rex", reason=result.stderr.strip())
+            return []
+        try:
+            panes = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return []
+        return panes if isinstance(panes, list) else []  # Rex encodes an empty Lua table as {}
 
     def open_in_nvim_split(
         self, path: Path, line: str, pane_path: Path, pane_id: str
@@ -1178,24 +1201,32 @@ def agent_transcript_path(agent_session: object) -> Path | None:
     return matches[0] if matches else None
 
 
-def read_transcript_text(path: Path, tail_bytes: int = TRANSCRIPT_TAIL_BYTES) -> str:
-    """Every string in the last `tail_bytes` of a JSONL transcript, one per line, in order."""
+def read_transcript_records(path: Path, tail_bytes: int) -> tuple[list[object], bool]:
+    """The JSONL records in the last `tail_bytes` of path, and whether that is all of it."""
     try:
         with path.open("rb") as fh:
             size = fh.seek(0, os.SEEK_END)
             fh.seek(max(0, size - tail_bytes))
             data = fh.read()
     except OSError:
-        return ""
+        return [], True
     lines = data.split(b"\n")
     if size > tail_bytes:
         lines = lines[1:]  # starts mid-record
-    strings: list[str] = []
+    records: list[object] = []
     for raw in lines:
         try:
-            stack = [json.loads(raw)]
+            records.append(json.loads(raw))
         except ValueError:
             continue
+    return records, size <= tail_bytes
+
+
+def read_transcript_text(path: Path, tail_bytes: int = TRANSCRIPT_TAIL_BYTES) -> str:
+    """Every string in the last `tail_bytes` of a JSONL transcript, one per line, in order."""
+    strings: list[str] = []
+    for record in read_transcript_records(path, tail_bytes)[0]:
+        stack = [record]
         while stack:
             item = stack.pop()
             if isinstance(item, str):
@@ -1205,6 +1236,86 @@ def read_transcript_text(path: Path, tail_bytes: int = TRANSCRIPT_TAIL_BYTES) ->
             elif isinstance(item, list):
                 stack.extend(reversed(item))
     return "\n".join(strings)
+
+
+# --------------------------------------------------------------------------- #
+# The agent's last reply, as a file
+# --------------------------------------------------------------------------- #
+
+REPLIES_KEPT = 50
+
+
+def _reply_in_record(record: object) -> tuple[object, str] | None:
+    """(message id, text) when a transcript record holds text the agent wrote to the user."""
+    if not isinstance(record, dict):
+        return None
+    kind = record.get("type")
+    if kind == "assistant":  # Claude Code
+        message = record.get("message")
+        # Subagents' messages, and Claude Code's own notices (an API error).
+        if record.get("isSidechain") or not isinstance(message, dict) \
+                or message.get("model") == "<synthetic>":
+            return None
+    elif kind == "message":  # pi
+        message = record.get("message")
+    elif kind == "response_item":  # Codex
+        message = record.get("payload")
+    else:
+        return None
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return None
+    content = message.get("content")
+    if not isinstance(content, list):
+        return None
+    texts = [
+        block["text"] for block in content
+        if isinstance(block, dict) and block.get("type") in ("text", "output_text")
+        and isinstance(block.get("text"), str) and block["text"].strip()
+    ]
+    if not texts:
+        return None
+    return message.get("id") or record.get("id"), "\n\n".join(texts)
+
+
+def last_reply(path: Path) -> str:
+    """The agent's latest message to the user in a session transcript, "" when there is none."""
+    tail_bytes = TRANSCRIPT_TAIL_BYTES
+    while True:
+        records, whole = read_transcript_records(path, tail_bytes)
+        replies = [reply for reply in map(_reply_in_record, records) if reply]
+        if replies or whole:
+            break
+        tail_bytes *= 8  # a long run of tool output since the agent last wrote
+    if not replies:
+        return ""
+    # Claude Code writes one record per content block, all with the message's id.
+    latest = replies[-1][0]
+    parts = [text for message_id, text in replies if message_id == latest] if latest else []
+    return "\n\n".join(parts or [replies[-1][1]]).strip() + "\n"
+
+
+def save_reply(text: str) -> Path:
+    """Write a reply to the cache folder; the same reply always gets the same file.
+
+    Comments made on it in nvim are tied to the file, so a later reply must not
+    replace it. The name starts with the reply's first words, for the tab line.
+    """
+    folder = log_path().parent / "replies"
+    folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    words = re.findall(r"[a-z0-9]+", re.sub(r"['\u2019]", "", text.lower()))
+    slug = "-".join(words[:6])[:48].strip("-")
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+    path = folder / f"{slug or 'reply'}-{digest}.md"
+    if path.exists():
+        path.touch()
+    else:
+        path.touch(mode=0o600)
+        path.write_text(text, encoding="utf-8")
+    kept = sorted(folder.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in kept[REPLIES_KEPT:]:
+        old.unlink(missing_ok=True)
+    return path
 
 
 def _rejoin_pair(line: str, following: str, transcript: str) -> str | None:
@@ -2759,6 +2870,40 @@ def cmd_links(args: argparse.Namespace) -> None:
     open_url(selection)
 
 
+def cmd_last_reply(args: argparse.Namespace) -> None:
+    """Open the last reply of the tab's agent in nvim, where it can be commented on.
+
+    The source pane's own agent; from another pane (the sidebar, a shell), the
+    agent in the tab whose transcript changed last.
+    """
+    pane_path = Path(args.pane_path)
+    pane_id = args.pane_id
+    backend = choose_backend(args.multiplexer, pane_id)
+
+    found = [
+        (block, path)
+        for block, session in backend.agent_sessions(pane_id)
+        if (path := agent_transcript_path(session))
+    ]
+    own = [path for block, path in found if block == pane_id]
+    transcript = own[0] if own else max(
+        (path for _, path in found), key=lambda p: p.stat().st_mtime, default=None
+    )
+    reply = last_reply(transcript) if transcript else ""
+    log_event("last_reply", pane_id=pane_id, transcript=str(transcript), length=len(reply))
+    if not reply:
+        if backend.name == "tmux":
+            message = "termscope: the last reply needs Herdr or Rex"
+        elif transcript is None:
+            message = "termscope: no agent session found in this tab"
+        else:
+            message = "termscope: the agent hasn't replied yet"
+        show_message(message, backend)
+        sys.exit(1)
+    source = resolve_source_pane_path(pane_path, pane_id, backend)
+    open_in_nvim_split(save_reply(reply), "", source, pane_id, backend)
+
+
 def cmd_sidebar_folder(args: argparse.Namespace) -> None:
     """Detached helper behind `open_target = "sidebar"` for a folder (Herdr only).
 
@@ -2853,6 +2998,11 @@ def main() -> None:
     links_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "rex", "auto"], default="auto")
     links_parser.add_argument("--sort", choices=["appearance", "alpha"], default=None)
 
+    reply_parser = subparsers.add_parser("last-reply")
+    reply_parser.add_argument("--pane-path", required=True)
+    reply_parser.add_argument("--pane-id", required=True)
+    reply_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "rex", "auto"], default="auto")
+
     # Internal: the detached half of a folder pick with open_target = "sidebar".
     sidebar_folder_parser = subparsers.add_parser("sidebar-folder")
     sidebar_folder_parser.add_argument("--folder", required=True)
@@ -2881,6 +3031,8 @@ def main() -> None:
         cmd_scan(args)
     elif args.command == "links":
         cmd_links(args)
+    elif args.command == "last-reply":
+        cmd_last_reply(args)
     elif args.command == "sidebar-folder":
         cmd_sidebar_folder(args)
     elif args.command == "sidebar-focus":

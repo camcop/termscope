@@ -51,7 +51,7 @@ jobs:
               'platforms': ['linux', 'macos'],
               'command': ['sh', 'scripts/install-dependencies.sh'],
           }]
-          assert {a['id'] for a in manifest['actions']} == {'open', 'open-links'}
+          assert {a['id'] for a in manifest['actions']} == {'open', 'open-links', 'last-reply'}
           assert {p['id'] for p in manifest['panes']} == {'picker', 'link-picker'}
           assert all(p['placement'] == 'popup' for p in manifest['panes'])
           assert all(p['width'] == '80%' and p['height'] == '60%' for p in manifest['panes'])

@@ -3255,6 +3255,124 @@ class TestLinkPickerCopy(unittest.TestCase):
         message.assert_not_called()
 
 
+class TestLastReply(unittest.TestCase):
+    """The agent's last message, from its transcript to a file in nvim."""
+
+    CLAUDE = [
+        {"type": "user", "message": {"role": "user", "content": "hi"}},
+        {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "Old"}]}},
+        {"type": "assistant", "message": {"id": "m2", "role": "assistant", "content": [{"type": "thinking", "thinking": "hm"}]}},
+        {"type": "assistant", "message": {"id": "m2", "role": "assistant", "content": [{"type": "text", "text": "# It's done\n"}]}},
+        {"type": "assistant", "message": {"id": "m2", "role": "assistant", "content": [{"type": "text", "text": "Two."}]}},
+        {"type": "assistant", "message": {"id": "m2", "role": "assistant", "content": [{"type": "tool_use", "input": {"text": "no"}}]}},
+        {"type": "assistant", "isSidechain": True,
+         "message": {"id": "m3", "role": "assistant", "content": [{"type": "text", "text": "subagent"}]}},
+        {"type": "assistant", "message": {"id": "m4", "role": "assistant", "model": "<synthetic>",
+                                          "content": [{"type": "text", "text": "API Error"}]}},
+        {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "text"}]}},
+    ]
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        env = patch.dict(tfp.os.environ, {"TERMSCOPE_LOG": str(self.base / "cache" / "termscope.log")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _write(self, name, records):
+        path = self.base / name
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        return path
+
+    def test_claude_joins_a_messages_blocks_and_skips_other_text(self):
+        self.assertEqual(tfp.last_reply(self._write("c.jsonl", self.CLAUDE)), "# It's done\n\n\nTwo.\n")
+
+    def test_pi_and_codex(self):
+        pi = [{"type": "message", "id": "a", "message": {"role": "assistant", "content": [{"type": "text", "text": "pi says"}]}},
+              {"type": "message", "id": "b", "message": {"role": "toolResult", "content": [{"type": "text", "text": "out"}]}}]
+        codex = [{"type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "x",
+                                                       "content": [{"type": "output_text", "text": "codex says"}]}},
+                 {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                                       "content": [{"type": "input_text", "text": "next"}]}},
+                 {"type": "event_msg", "payload": {"type": "task_complete"}}]
+        self.assertEqual(tfp.last_reply(self._write("p.jsonl", pi)), "pi says\n")
+        self.assertEqual(tfp.last_reply(self._write("x.jsonl", codex)), "codex says\n")
+
+    def test_messages_without_an_id_are_not_joined(self):
+        record = {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "one"}]}}
+        other = json.loads(json.dumps(record).replace("one", "two"))
+        self.assertEqual(tfp.last_reply(self._write("n.jsonl", [record, other])), "two\n")
+
+    def test_looks_further_back_when_the_tail_has_no_reply(self):
+        path = self._write("t.jsonl", self.CLAUDE + [{"type": "user", "x": "y" * 500}] * 5)
+        with patch.object(tfp, "TRANSCRIPT_TAIL_BYTES", 100):
+            self.assertIn("Two.", tfp.last_reply(path))
+
+    def test_no_reply_is_empty(self):
+        self.assertEqual(tfp.last_reply(self._write("e.jsonl", self.CLAUDE[:1])), "")
+        self.assertEqual(tfp.last_reply(self.base / "missing.jsonl"), "")
+
+    def test_same_reply_same_file_and_old_ones_go(self):
+        first = tfp.save_reply("# It's done: all of it\n")
+        self.assertTrue(first.name.startswith("its-done-all-of-it-"), first.name)
+        self.assertEqual(first.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(tfp.save_reply("# It's done: all of it\n"), first)
+        os.utime(first, (1, 1))
+        with patch.object(tfp, "REPLIES_KEPT", 2):
+            others = [tfp.save_reply(f"reply {n}\n") for n in range(2)]
+        self.assertFalse(first.exists())
+        self.assertTrue(all(p.exists() for p in others))
+        self.assertTrue(tfp.save_reply("\u2713\n").name.startswith("reply-"))
+
+    def _open(self, sessions, pane_id="block:src"):
+        backend = tfp.RexBackend()
+        args = SimpleNamespace(pane_path="/repo", pane_id=pane_id, multiplexer="rex")
+        with patch.object(tfp, "choose_backend", return_value=backend), \
+                patch.object(backend, "agent_sessions", return_value=sessions), \
+                patch.object(tfp, "show_message") as message, \
+                patch.object(tfp, "open_in_nvim_split") as opened:
+            try:
+                tfp.cmd_last_reply(args)
+            except SystemExit as exc:
+                self.assertEqual(exc.code, 1)
+                return message.call_args.args[0]
+        return opened.call_args.args[0].read_text(encoding="utf-8")
+
+    def _session(self, name, text, mtime):
+        path = self._write(name, [
+            {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+        ])
+        os.utime(path, (mtime, mtime))
+        return {"agent": "pi", "kind": "path", "value": str(path)}
+
+    def test_own_agent_first_then_the_one_that_wrote_last(self):
+        old = self._session("old.jsonl", "old", 100)
+        new = self._session("new.jsonl", "new", 200)
+        self.assertEqual(self._open([("block:src", old), ("block:b", new)]), "old\n")
+        self.assertEqual(self._open([("block:a", old), ("block:b", new)]), "new\n")
+
+    def test_says_why_there_is_nothing_to_open(self):
+        self.assertIn("no agent session", self._open([]))
+        silent = {"agent": "pi", "kind": "path", "value": str(self._write("s.jsonl", []))}
+        self.assertIn("hasn't replied", self._open([("block:src", silent)]))
+
+    def test_agent_sessions_from_both_backends(self):
+        panes = [{"id": "block:src", "text": "x", "program": "vim", "command": ["vim"]},
+                 {"id": "block:b", "text": "y", "program": "claude", "command": ["claude", "--resume", "abc"]}]
+        session = {"agent": "claude", "kind": "id", "value": "abc"}
+        with patch.object(tfp.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(panes), stderr="")):
+            self.assertEqual(tfp.RexBackend().agent_sessions("block:src"), [("block:b", session)])
+        listed = {"result": {"panes": [
+            {"pane_id": "w1:p2", "tab_id": "w1:t1", "agent_session": session},
+            {"pane_id": "w1:p1", "tab_id": "w1:t1"},
+            {"pane_id": "w1:p3", "tab_id": "w1:t2", "agent_session": session},
+        ]}}
+        with patch.object(tfp.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(listed), stderr="")):
+            self.assertEqual(tfp.HerdrBackend().agent_sessions("w1:p1"), [("w1:p2", session)])
+        self.assertEqual(tfp.TmuxBackend().agent_sessions("%1"), [])
+
+
 class TestAgentTranscriptRejoin(unittest.TestCase):
     """Agents that wrap their own output: rejoin URLs and paths using the session transcript."""
 
