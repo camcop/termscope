@@ -37,7 +37,7 @@ Then run the `Validate Herdr manifest` Python in `.github/workflows/ci.yml`. Tha
 - `min_herdr_version` at least `0.7.4`
 - platforms `linux` and `macos`
 - build command `sh scripts/install-dependencies.sh`
-- actions `open` and `open-links`
+- actions `open`, `open-links` and `last-reply`
 - popup panes `picker` and `link-picker` at 80% by 60%
 - `cable/termscope-*.toml` source command length 2, `no_sort` true, frecency false
 
