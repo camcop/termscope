@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -20,13 +21,19 @@ class TestDependencyInstaller(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.bin_dir = Path(self.temp_dir.name) / "bin"
         self.bin_dir.mkdir()
+        # The few tools the installer and the fake brew need, so the host's own
+        # `tv` in /usr/bin stays out of sight.
+        system_dir = Path(self.temp_dir.name) / "system"
+        system_dir.mkdir()
+        for tool in ("sh", "mkdir", "cat", "chmod"):
+            (system_dir / tool).symlink_to(shutil.which(tool) or f"/bin/{tool}")
         self.config_home = Path(self.temp_dir.name) / "config"
         self.config_home.mkdir()
         self.marker = Path(self.temp_dir.name) / "brew-called"
         self.env = os.environ.copy()
         self.env.update(
             {
-                "PATH": f"{self.bin_dir}:/usr/bin:/bin",
+                "PATH": f"{self.bin_dir}:{system_dir}",
                 "FAKE_BIN": str(self.bin_dir),
                 "BREW_MARKER": str(self.marker),
                 "HOME": self.temp_dir.name,
