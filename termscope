@@ -105,7 +105,22 @@ class MultiplexerBackend(ABC):
 
     def agent_transcripts(self) -> list[str]:
         """Transcripts read by the last capture, source pane's first."""
-        return []
+        return list(getattr(self, "_transcripts", []))
+
+    def _rejoin_with_transcript(self, text: str, agent_session: object, pane_id: object) -> str:
+        """A pane's text with its agent's own wraps joined; keeps the transcript."""
+        if not agent_transcripts_enabled():
+            return text
+        transcript_path = agent_transcript_path(agent_session)
+        if transcript_path is None:
+            return text
+        transcript = read_transcript_text(transcript_path)
+        if not hasattr(self, "_transcripts"):
+            self._transcripts: list[str] = []
+        self._transcripts.append(transcript)
+        text, joins = rejoin_agent_wraps(text, transcript)
+        log_event("agent_rejoin", pane_id=pane_id, transcript=str(transcript_path), joins=joins)
+        return text
 
     def annotates_folders(self) -> bool:
         """Whether Ctrl-Y can review a folder, not only a file."""
@@ -384,28 +399,10 @@ class HerdrBackend(MultiplexerBackend):
         self._transcripts: list[str] = []
         return "\n".join(self._read_pane(pane) for pane in self._tab_panes(pane_id))
 
-    def agent_transcripts(self) -> list[str]:
-        return list(getattr(self, "_transcripts", []))
-
     def _read_pane(self, pane: dict) -> str:
-        text = self._read_visible(pane)
-        if not agent_transcripts_enabled():
-            return text
-        transcript_path = agent_transcript_path(pane.get("agent_session"))
-        if transcript_path is None:
-            return text
-        transcript = read_transcript_text(transcript_path)
-        if not hasattr(self, "_transcripts"):
-            self._transcripts = []
-        self._transcripts.append(transcript)
-        text, joins = rejoin_agent_wraps(text, transcript)
-        log_event(
-            "agent_rejoin",
-            pane_id=pane.get("pane_id"),
-            transcript=str(transcript_path),
-            joins=joins,
+        return self._rejoin_with_transcript(
+            self._read_visible(pane), pane.get("agent_session"), pane.get("pane_id")
         )
-        return text
 
     def _read_visible(self, pane: dict) -> str:
         """The pane's visible rows, with soft-wrapped lines joined back together.
@@ -907,6 +904,8 @@ class HerdrBackend(MultiplexerBackend):
 
 # Lua run by `rex do`: the visible screen of every placed terminal in the
 # source pane's tab, the source pane's first, leaving out the picker's own pane.
+# Each comes with the command Rex would resume its program with, which names the
+# agent session in it.
 REX_CAPTURE_LUA = r"""
 local src, skip = rex.args.pane, rex.args.skip
 local list = rex.session.list_blocks{}
@@ -922,16 +921,41 @@ for _, b in ipairs((list and list.blocks) or {}) do
     order[#order + 1] = b.block_id
   end
 end
-local texts = {}
+local panes = {}
 for _, id in ipairs(order) do
   local r = rex.block.call("com.superlogical.terminal", "format", {
     block_id = id, format = "text", trim = true, unwrap = true,
     area = { from = { tag = "active", x = 0, y = 0 } },
   })
-  if r and r.content then texts[#texts + 1] = r.content end
+  if r and r.content then
+    local pane = { id = id, text = r.content }
+    local ok, resume = pcall(rex.block.call, "com.superlogical.terminal",
+      "program_resume_records", { block_id = id })
+    for _, record in ipairs(ok and resume and resume.records or {}) do
+      if record.chosen then
+        pane.program, pane.command = record.program, record.command
+      end
+    end
+    panes[#panes + 1] = pane
+  end
 end
-return table.concat(texts, "\n")
+return panes
 """
+
+# The word before the session in each agent's resume command.
+_REX_RESUME_WORDS = {"claude": "--resume", "pi": "--session", "codex": "resume"}
+
+
+def rex_agent_session(program: object, command: object) -> dict | None:
+    """The agent session in a Rex resume record, in the shape Herdr reports one."""
+    word = _REX_RESUME_WORDS.get(program) if isinstance(program, str) else None
+    if word is None or not isinstance(command, list) or word not in command:
+        return None
+    after = command[command.index(word) + 1:]
+    if not after or not isinstance(after[0], str):
+        return None
+    kind = "path" if "/" in after[0] else "id"
+    return {"agent": program, "kind": kind, "value": after[0]}
 
 
 class RexBackend(MultiplexerBackend):
@@ -969,10 +993,20 @@ class RexBackend(MultiplexerBackend):
             log_event("capture_failed", backend="rex", reason=result.stderr.strip())
             return ""
         try:
-            text = json.loads(result.stdout)
+            panes = json.loads(result.stdout)
         except json.JSONDecodeError:
             return ""
-        return text if isinstance(text, str) else ""
+        if not isinstance(panes, list):
+            return ""  # Rex encodes an empty Lua table as {}
+        self._transcripts = []
+        return "\n".join(
+            self._rejoin_with_transcript(
+                pane["text"],
+                rex_agent_session(pane.get("program"), pane.get("command")),
+                pane.get("id"),
+            )
+            for pane in panes
+        )
 
     def open_in_nvim_split(
         self, path: Path, line: str, pane_path: Path, pane_id: str
@@ -1114,7 +1148,7 @@ def agent_transcripts_enabled() -> bool:
 
 
 def agent_transcript_path(agent_session: object) -> Path | None:
-    """The session transcript behind a Herdr pane's `agent_session`, if it can be found."""
+    """The session transcript behind a pane's `agent_session`, if it can be found."""
     if not isinstance(agent_session, dict):
         return None
     value = agent_session.get("value")
@@ -1132,6 +1166,9 @@ def agent_transcript_path(agent_session: object) -> Path | None:
     elif agent == "pi":
         config = os.environ.get("PI_CODING_AGENT_DIR") or str(Path.home() / ".pi" / "agent")
         root, pattern = Path(config) / "sessions", f"*/*_{value}.jsonl"
+    elif agent == "codex":
+        config = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
+        root, pattern = Path(config) / "sessions", f"*/*/*/rollout-*-{value}.jsonl"
     else:
         return None
     try:
@@ -1142,7 +1179,7 @@ def agent_transcript_path(agent_session: object) -> Path | None:
 
 
 def read_transcript_text(path: Path, tail_bytes: int = TRANSCRIPT_TAIL_BYTES) -> str:
-    """Every string in the last `tail_bytes` of a JSONL transcript, one per line."""
+    """Every string in the last `tail_bytes` of a JSONL transcript, one per line, in order."""
     try:
         with path.open("rb") as fh:
             size = fh.seek(0, os.SEEK_END)
@@ -1164,9 +1201,9 @@ def read_transcript_text(path: Path, tail_bytes: int = TRANSCRIPT_TAIL_BYTES) ->
             if isinstance(item, str):
                 strings.append(item)
             elif isinstance(item, dict):
-                stack.extend(item.values())
+                stack.extend(reversed(item.values()))
             elif isinstance(item, list):
-                stack.extend(item)
+                stack.extend(reversed(item))
     return "\n".join(strings)
 
 
@@ -1571,6 +1608,86 @@ LINE_SUFFIX_RE = re.compile(r"^(.+?):(\d+)(?::\d+)?:?$")
 BARE_MARKERS = {"~", "~/", "/", ".", "./", "..", "../"}
 
 
+# An absolute or home path in running text. Not the inside of a URL or of a
+# longer relative path.
+ABSOLUTE_PATH_RE = re.compile(r"(?<![\w.:/~@-])(?:~|/[\w.@+~-]+)(?:/[\w.@+~-]+)+")
+# Agents shorten a path to "…/tail".
+ELLIPSIS_RE = re.compile(r"^(?:…|\.\.\.)/")
+MAX_TRANSCRIPT_PATHS = 5000
+MAX_PATH_LENGTH = 1024
+
+
+class TranscriptPaths:
+    """Finds the file an agent means by a short path, from its transcripts.
+
+    An agent working outside the pane's repo writes `docs/setup.md` on screen,
+    but its tool calls name /home/me/other/docs/setup.md. Paths mentioned last
+    win. Nothing is read until the first lookup.
+    """
+
+    def __init__(self, transcripts: list[str]) -> None:
+        self._transcripts = transcripts
+        self._by_name: dict[str, list[str]] | None = None
+        self._paths: list[str] = []
+        self._roots: list[str] | None = None
+
+    def find(self, relative: str) -> str | None:
+        """The existing file or folder that `relative` is the end of."""
+        if not self._transcripts:
+            return None
+        relative = relative.rstrip("/")
+        for path in self._named(os.path.basename(relative)):
+            if path.endswith("/" + relative) and os.path.exists(path):
+                return path
+        if "/" in relative:
+            for root in self._repo_roots():
+                candidate = os.path.join(root, relative)
+                if os.path.exists(candidate):
+                    return candidate
+        return None
+
+    def _named(self, name: str) -> list[str]:
+        if self._by_name is None:
+            self._load()
+        assert self._by_name is not None
+        return self._by_name.get(name, [])
+
+    def _load(self) -> None:
+        for transcript in self._transcripts:
+            last: dict[str, int] = {}
+            for m in ABSOLUTE_PATH_RE.finditer(transcript):
+                if len(m.group(0)) <= MAX_PATH_LENGTH:
+                    last[m.group(0).rstrip(".")] = m.start()
+            newest = sorted(last, key=last.__getitem__, reverse=True)[:MAX_TRANSCRIPT_PATHS]
+            self._paths.extend(os.path.normpath(os.path.expanduser(p)) for p in newest)
+        self._by_name = {}
+        for path in self._paths:
+            self._by_name.setdefault(os.path.basename(path), []).append(path)
+
+    def _repo_roots(self) -> list[str]:
+        """The repos the mentioned paths are in, latest first."""
+        if self._roots is None:
+            seen: dict[str, str | None] = {}
+
+            def root_of(folder: str) -> str | None:
+                below = []
+                while folder not in seen:
+                    below.append(folder)
+                    if os.path.exists(os.path.join(folder, ".git")):
+                        seen[folder] = folder
+                    elif folder == os.path.dirname(folder):
+                        seen[folder] = None
+                    else:
+                        folder = os.path.dirname(folder)
+                root = seen[folder]
+                seen.update(dict.fromkeys(below, root))
+                return root
+
+            roots = (root_of(path) for path in self._paths)
+            self._roots = list(dict.fromkeys(r for r in roots if r))
+        return self._roots
+
+
 def _split_line_suffix(token: str) -> tuple[str, str]:
     token = token.rstrip(".,;!?")
     m = LINE_SUFFIX_RE.match(token)
@@ -1585,6 +1702,7 @@ def extract_visible_candidates(
     search_root: Path,
     pane_path: Path,
     sort: str = "appearance",
+    transcripts: list[str] | None = None,
 ) -> list[str]:
     """Visible text that names an existing file or folder.
 
@@ -1594,8 +1712,13 @@ def extract_visible_candidates(
     unique repo basename when it carries a line number or stands alone,
     alone meaning a whole line or a quoted span. A bare name without an
     extension, like "README", only counts when it stands alone.
+
+    What that misses is looked for as a path from the folder that holds the
+    repo ("other-repo/docs/x.md"), as the end of one path in the repo, and as a
+    path the agent on screen named in full in its transcript.
     """
     home = Path.home()
+    mentioned = TranscriptPaths(transcripts or [])
     root_str = str(search_root)
 
     indexed = {os.path.join(root_str, p.rstrip("/")) for p in repo_paths}
@@ -1639,13 +1762,34 @@ def extract_visible_candidates(
             candidate = os.path.abspath(candidate)
             if candidate in indexed or os.path.exists(candidate):
                 return display_for(candidate)
-        return None
+        if base.startswith(("~", "/", "./", "../")):
+            return None
+        found = resolve_elsewhere(base)
+        return display_for(found) if found else None
+
+    def resolve_elsewhere(base: str) -> str | None:
+        if "/" in base:
+            beside = os.path.join(search_root.parent, base)
+            if os.path.exists(beside):
+                return beside
+            end = "/" + base.rstrip("/")
+            hits = [
+                path
+                for path in by_basename.get(os.path.basename(end), [])
+                if path.endswith(end)
+            ]
+            if len(hits) == 1:
+                return os.path.join(search_root, hits[0])
+        elif "." not in base.strip("."):
+            return None  # a word on its own, like the repo's name in a status line
+        return mentioned.find(base)
 
     def consider(token: str, pos: int, standalone: bool) -> None:
         base, line_num = _split_line_suffix(token.strip())
+        base, shortened = ELLIPSIS_RE.subn("", base)
         if not base:
             return
-        display = resolve(base, standalone, bool(line_num))
+        display = resolve(base, standalone or bool(shortened), bool(line_num))
         if display is None:
             return
         if line_num:
@@ -2405,7 +2549,8 @@ def cmd_pick(args: argparse.Namespace) -> None:
     repo_paths = list_repo_files(search_root)
     sort = getattr(args, "sort", None) or os.environ.get("TERMSCOPE_SORT", "appearance")
     file_candidates = extract_visible_candidates(
-        screen_text, repo_paths, search_root, source_pane_path, sort="appearance"
+        screen_text, repo_paths, search_root, source_pane_path, sort="appearance",
+        transcripts=backend.agent_transcripts(),
     )
     candidates = merge_link_candidates(file_candidates, screen_text)
     links = candidates[len(file_candidates):]
@@ -2427,7 +2572,12 @@ def cmd_pick(args: argparse.Namespace) -> None:
     # Filter out whitespace-only candidates that would produce an empty picker.
     # Fallback keys off visible *files* only: a lone URL must not hide the repo.
     real_candidates = [c for c in candidates if c.strip()]
-    visible_empty = not any(c.strip() for c in file_candidates)
+    # Nor does the folder the pane is in, which a prompt or status line shows.
+    here = {source_pane_path, search_root}
+    visible_empty = not any(
+        c.strip() and resolve_existing_path(c, source_pane_path, search_root) not in here
+        for c in file_candidates
+    )
 
     if visible_empty:
         log_event(
@@ -2653,7 +2803,8 @@ def cmd_scan(args: argparse.Namespace) -> None:
     screen_text = strip_ansi(screen_text)
     repo_paths = list_repo_files(search_root)
     candidates = extract_visible_candidates(
-        screen_text, repo_paths, search_root, source_pane_path, sort
+        screen_text, repo_paths, search_root, source_pane_path, sort,
+        transcripts=backend.agent_transcripts(),
     )
 
     result = {
