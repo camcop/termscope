@@ -294,7 +294,7 @@ close_on_exit = true
 | `TERMSCOPE_OPENER` | Override default opener, e.g. `open -a Zen` or `open -a Firefox` |
 | `TERMSCOPE_SORT` | Default sort: `appearance` (default) or `alpha` |
 | `TERMSCOPE_FORGE_REFS` | `0` leaves issue and PR refs (`#12`, `owner/repo#12`) out of the link picker. Default: on |
-| `TERMSCOPE_AGENT_TRANSCRIPTS` | `0` stops Termscope reading Claude Code and pi transcripts, which it uses to rejoin URLs and paths those agents wrapped and to tell which repo an issue/PR ref belongs to (Herdr only). Default: on |
+| `TERMSCOPE_AGENT_TRANSCRIPTS` | `0` stops Termscope reading Claude Code, pi and Codex transcripts, which it uses to rejoin URLs and paths those agents wrapped, to find files they name by a short path, and to tell which repo an issue/PR ref belongs to (Herdr only). Default: on |
 | `BAT_THEME` | `bat` theme for file previews. Default: `ansi`, the terminal's own colors, so text stays readable on light and dark themes |
 | `TERMSCOPE_LOG` | JSON event log path. Default: `$XDG_CACHE_HOME/termscope/termscope.log` (`~/.cache/...` if unset) |
 | `TERMSCOPE_DEBUG_DIR` | Directory for per-run debug dumps (unset = off) |
@@ -340,11 +340,18 @@ captures visible text from every pane in the tab with
 `herdr pane read --source recent-unwrapped --lines <viewport rows>`, so paths
 the terminal soft-wrapped across rows come back whole (a pane scrolled into its
 history uses `--source visible`). Coding agents with their own TUI, such as
-Claude Code and pi, break long lines themselves, so for a pane Herdr reports as
-running one of them, Termscope reads the end of that session's transcript and
-rejoins two rows when the URL or path cut at the end of one, plus the start of
-the next, appears unbroken in the transcript. It then scans the repo with `fd`
-and runs Television. Two bundled channels let `Ctrl-S` cycle between
+Claude Code and pi, break long lines themselves, so for a pane Herdr or Rex
+reports as running Claude Code, pi or Codex, Termscope reads the end of that
+session's transcript and rejoins two rows when the URL or path cut at the end of
+one, plus the start of the next, appears unbroken in the transcript. It then
+scans the repo with `fd` and runs Television.
+
+Agents also write short paths for files outside the pane's directory. A path
+that isn't found there is tried from the folder that holds the repo, then as the
+end of a single path in the repo, then against the full paths in the agent's
+transcript, the latest first.
+
+Two bundled channels let `Ctrl-S` cycle between
 appearance and alphabetical order. File previews use `bat` when available and a
 built-in text preview otherwise.
 

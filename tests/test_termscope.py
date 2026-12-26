@@ -592,6 +592,86 @@ class TestExtractVisibleCandidatesAgentScreen(unittest.TestCase):
         )
 
 
+class TestPathsOutsideThePane(unittest.TestCase):
+    """Short paths that name a file somewhere else than the pane or repo root."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        for rel in (
+            "app/src/app/views.py", "app/src/a/main.yml", "app/src/b/main.yml",
+            "other/docs/guide.md", "other/lib/deep/tool.py", "third/docs/guide.md",
+        ):
+            path = self.base / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x", encoding="utf-8")
+        for repo in ("app", "other", "third"):
+            (self.base / repo / ".git").mkdir()
+        self.root = self.base / "app"
+
+    def find(self, screen, *mentions):
+        """What the picker lists, as paths from the folder that holds the repos."""
+        repo_paths = [str(p.relative_to(self.root)) for p in self.root.rglob("*") if ".git" not in p.parts]
+        found = tfp.extract_visible_candidates(
+            screen, repo_paths, self.root, self.root, transcripts=[" ".join(f"`{m}`" for m in mentions)]
+        )
+        return [f[len(str(self.base)) + 1:] if f.startswith(str(self.base)) else "app/" + f for f in found]
+
+    def test_end_of_one_repo_path(self):
+        self.assertEqual(self.find("edited app/views.py:12"), ["app/src/app/views.py:12"])
+
+    def test_end_of_several_repo_paths_is_left_out(self):
+        (self.root / "src/a/x").mkdir()
+        (self.root / "src/b/x").mkdir()
+        for side in "ab":
+            (self.root / "src" / side / "x" / "y.yml").write_text("x", encoding="utf-8")
+        self.assertEqual(self.find("edited x/y.yml"), [])
+
+    def test_path_from_the_folder_that_holds_the_repo(self):
+        self.assertEqual(self.find("see other/docs/guide.md"), ["other/docs/guide.md"])
+
+    def test_mentioned_in_full_in_the_transcript(self):
+        self.assertEqual(self.find("see docs/guide.md"), [])
+        self.assertEqual(self.find("see docs/guide.md", self.base / "other/docs/guide.md"), ["other/docs/guide.md"])
+
+    def test_the_latest_mention_wins(self):
+        mentions = [self.base / "other/docs/guide.md", self.base / "third/docs/guide.md"]
+        self.assertEqual(self.find("see docs/guide.md", *mentions), ["third/docs/guide.md"])
+        self.assertEqual(self.find("see docs/guide.md", *reversed(mentions)), ["other/docs/guide.md"])
+
+    def test_a_file_that_is_gone_does_not_win(self):
+        mentions = [self.base / "other/docs/guide.md", self.base / "gone/docs/guide.md"]
+        self.assertEqual(self.find("see docs/guide.md", *mentions), ["other/docs/guide.md"])
+
+    def test_another_file_of_a_repo_the_agent_worked_in(self):
+        self.assertEqual(
+            self.find("see lib/deep/tool.py", self.base / "other/docs/guide.md"), ["other/lib/deep/tool.py"]
+        )
+
+    def test_a_bare_name_needs_its_own_mention(self):
+        self.assertEqual(self.find("see tool.py", self.base / "other/docs/guide.md"), [])
+        self.assertEqual(self.find("see tool.py", self.base / "other/lib/deep/tool.py"), ["other/lib/deep/tool.py"])
+
+    def test_a_word_on_its_own_is_not_a_mentioned_folder(self):
+        self.assertEqual(self.find("  other  \n", self.base / "other"), [])
+
+    def test_ellipsis(self):
+        for dots in ("…", "..."):
+            with self.subTest(dots=dots):
+                self.assertEqual(self.find(f"read {dots}/app/views.py"), ["app/src/app/views.py"])
+                self.assertEqual(self.find(f"read {dots}/views.py"), ["app/src/app/views.py"])
+
+    def test_the_pane_comes_first(self):
+        (self.root / "docs").mkdir()
+        (self.root / "docs/guide.md").write_text("x", encoding="utf-8")
+        self.assertEqual(self.find("see docs/guide.md", self.base / "other/docs/guide.md"), ["app/docs/guide.md"])
+
+    def test_url_and_very_deep_paths_are_not_mentions(self):
+        url = f"https://x.io{self.base}/other/docs/guide.md"
+        self.assertEqual(self.find("see docs/guide.md", url, "/" + "a/" * 5000 + "guide.md"), [])
+
+
 class TestParseTvResult(unittest.TestCase):
     def test_enter_outputs_selection_only(self):
         result = tfp.parse_tv_result("src/main.py\n", ("ctrl-o", "ctrl-y"))
@@ -965,6 +1045,24 @@ class TestNoCandidates(unittest.TestCase):
             any("No files found in repo" in str(call) for call in display_calls),
             f"expected 'No files found in repo' in display-message calls, got: {display_calls}"
         )
+
+
+    def test_only_the_panes_own_folder_falls_back_to_full_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "a.py").write_text("x", encoding="utf-8")
+            args = SimpleNamespace(pane_path=str(root), pane_id="%1")
+            for screen, full_repo in ((f"{root} main", True), (f"{root} main\nsee a.py", False)):
+                with self.subTest(screen=screen), \
+                     patch.object(tfp, "resolve_source_pane_path", return_value=root), \
+                     patch.object(tfp, "find_search_root", return_value=root), \
+                     patch.object(tfp, "capture_pane_text", return_value=screen), \
+                     patch.object(tfp, "list_repo_files", return_value=["a.py"]), \
+                     patch.object(tfp, "log_event"), patch.object(tfp, "debug_dump"), \
+                     patch.object(tfp, "run_tv_visible", return_value=None) as visible, \
+                     patch.object(tfp, "run_tv_full_repo", return_value=tfp.PickerResult("", "")) as full:
+                    tfp.cmd_pick(args)
+                self.assertEqual((full.called, visible.called), (full_repo, not full_repo))
 
 
 class TestCancelledPickerNoOpen(unittest.TestCase):
@@ -1980,8 +2078,10 @@ class TestRexBackend(unittest.TestCase):
 
     def test_capture_returns_the_scripts_text(self):
         backend = tfp.RexBackend()
-        with patch.object(tfp.subprocess, "run", return_value=self._run(stdout='"a.py\\nb.py"')) as run:
+        panes = json.dumps([{"id": "block:src", "text": "a.py"}, {"id": "block:two", "text": "b.py"}])
+        with patch.object(tfp.subprocess, "run", return_value=self._run(stdout=panes)) as run:
             self.assertEqual(backend.capture_pane_text("block:src"), "a.py\nb.py")
+        self.assertEqual(backend.agent_transcripts(), [])
         argv = run.call_args.args[0]
         self.assertEqual(argv[1:3], ["do", "-e"])
         self.assertEqual(json.loads(argv[argv.index("--args") + 1])["pane"], "block:src")
@@ -1990,6 +2090,41 @@ class TestRexBackend(unittest.TestCase):
         backend = tfp.RexBackend()
         with patch.object(tfp.subprocess, "run", return_value=self._run(returncode=1)):
             self.assertEqual(backend.capture_pane_text("block:src"), "")
+
+    def test_capture_without_panes_is_empty(self):
+        with patch.object(tfp.subprocess, "run", return_value=self._run(stdout="{}")):
+            self.assertEqual(tfp.RexBackend().capture_pane_text("block:src"), "")
+
+    def test_capture_rejoins_wraps_and_keeps_the_transcript(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp) / "projects" / "-repo" / "abc-1.jsonl"
+            session.parent.mkdir(parents=True)
+            session.write_text(json.dumps({"text": "see docs/setup/machine-setup.md"}) + "\n", encoding="utf-8")
+            panes = json.dumps([{
+                "id": "block:src",
+                "text": "  see docs/setup/machine\n  -setup.md",
+                "program": "claude",
+                "command": ["claude", "--resume", "abc-1", "--model", "opus"],
+            }])
+            backend = tfp.RexBackend()
+            with patch.dict(tfp.os.environ, {"CLAUDE_CONFIG_DIR": tmp, "TERMSCOPE_LOG": tmp + "/log"}), \
+                    patch.object(tfp.subprocess, "run", return_value=self._run(stdout=panes)):
+                self.assertIn("docs/setup/machine-setup.md", backend.capture_pane_text("block:src"))
+            self.assertEqual(backend.agent_transcripts(), ["see docs/setup/machine-setup.md"])
+
+    def test_agent_session_from_the_resume_command(self):
+        cases = [
+            ("claude", ["claude", "--resume", "abc", "--name", "x"], {"agent": "claude", "kind": "id", "value": "abc"}),
+            ("pi", ["pi", "--session", "/s/x.jsonl"], {"agent": "pi", "kind": "path", "value": "/s/x.jsonl"}),
+            ("codex", ["/opt/bin/codex", "resume", "abc"], {"agent": "codex", "kind": "id", "value": "abc"}),
+            ("claude", ["claude", "--continue"], None),
+            ("claude", ["claude", "--resume"], None),
+            ("vim", ["vim", "--resume", "abc"], None),
+            (None, None, None),
+        ]
+        for program, command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(tfp.rex_agent_session(program, command), expected)
 
     def test_sidebar_target_asks_the_rex_action(self):
         backend = tfp.RexBackend()
@@ -3192,6 +3327,10 @@ class TestAgentTranscriptRejoin(unittest.TestCase):
         text = tfp.read_transcript_text(path)
         self.assertIn(self.URL, text)
         self.assertIn("out/report.md", text)
+
+    def test_read_transcript_text_keeps_the_order(self):
+        path = self._write_jsonl(self.base / "s.jsonl", [{"a": ["1", {"b": "2", "c": "3"}], "d": "4"}, {"e": "5"}])
+        self.assertEqual(tfp.read_transcript_text(path), "1\n2\n3\n4\n5")
 
     def test_read_transcript_text_reads_only_the_tail(self):
         path = self._write_jsonl(self.base / "s.jsonl", [
