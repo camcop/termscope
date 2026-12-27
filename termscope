@@ -325,7 +325,9 @@ def open_settings() -> dict:
     return settings
 
 
-ANNOTATORS = ("plannotator", "herdr-annotate")
+ANNOTATORS = ("plannotator", "herdr-annotate", "nvim")
+# Replaces the cable files' footer, which names Plannotator, for `annotator = "nvim"`.
+NVIM_ANNOTATOR_FOOTER = "Enter, Ctrl-Y  Neovim  ·  Ctrl-O  Default app  ·  URLs: Enter opens, Ctrl-Y copies"
 HERDR_NVIM_PLUGIN_ID = "chmarax.herdr-nvim"
 # Seconds open-link waits, so the picker popup is gone before the sidebar takes focus.
 SIDEBAR_OPEN_DELAY = "0.2"
@@ -367,7 +369,7 @@ def _herdr_nvim_socket_path(tab: str) -> Path:
 
 
 def annotator_setting() -> str:
-    """Which reviewer Ctrl-Y opens under Herdr: `plannotator` (default) or `herdr-annotate`."""
+    """What Ctrl-Y opens: `plannotator` (default), `herdr-annotate` (Herdr only), or `nvim`, the same as Enter."""
     value = _plugin_config().get("annotator")
     return value if value in ANNOTATORS else ANNOTATORS[0]
 
@@ -2199,6 +2201,8 @@ def _run_tv(
         if preview:
             # Wrap long lines instead of cutting them off at the right edge.
             command.append("--preview-word-wrap")
+            if annotator_setting() == "nvim":
+                command.extend(["--preview-footer", NVIM_ANNOTATOR_FOOTER])
         else:
             command.append("--no-preview")
         command.append(f"termscope-{sort}")
@@ -2510,6 +2514,8 @@ def _open_target(
         debug_dump(state)
         return
 
+    if mode == "annotate" and annotator_setting() == "nvim":
+        mode = "nvim"
     state.mode = mode
     state.line = parsed.line
 

@@ -1213,6 +1213,44 @@ class TestOpenTargetAnnotate(unittest.TestCase):
         enter_call = send_keys_calls[1]
         self.assertIn("Enter", enter_call.args[0])
 
+    def _annotate_with(self, annotator: str, target: Path, text: str):
+        """Ctrl-Y on target with `annotator` set; returns the nvim and annotate mocks."""
+        state = tfp.DebugState()
+        with tempfile.TemporaryDirectory() as config_dir:
+            Path(config_dir, "config.toml").write_text(
+                f'annotator = "{annotator}"\n', encoding="utf-8"
+            )
+            with patch.dict(os.environ, {"HERDR_PLUGIN_CONFIG_DIR": config_dir}), \
+                 patch.object(tfp, "resolve_existing_path", return_value=target), \
+                 patch.object(tfp, "copy_to_clipboard"), \
+                 patch.object(tfp, "open_in_nvim_split") as nvim, \
+                 patch.object(tfp, "send_annotate_command") as annotate:
+                tfp._open_target(
+                    mode="annotate", target_text=text, pane_path=Path("/tmp/repo"),
+                    pane_id="w1:p1", search_root=Path("/tmp/repo"), state=state,
+                    backend=tfp.HerdrBackend(),
+                )
+        return state, nvim, annotate
+
+    def test_annotator_nvim_opens_like_enter(self):
+        target = Path("/tmp/repo/src/main.py")
+        state, nvim, annotate = self._annotate_with("nvim", target, "src/main.py:12")
+        annotate.assert_not_called()
+        self.assertEqual(nvim.call_args.args[:2], (target, "12"))
+        self.assertEqual(state.mode, "nvim")
+
+    def test_annotator_nvim_opens_folders(self):
+        with tempfile.TemporaryDirectory() as folder:
+            _, nvim, annotate = self._annotate_with("nvim", Path(folder), "src")
+        annotate.assert_not_called()
+        nvim.assert_called_once()
+
+    def test_other_annotators_do_not_open_nvim(self):
+        target = Path("/tmp/repo/src/main.py")
+        _, nvim, annotate = self._annotate_with("herdr-annotate", target, "src/main.py")
+        nvim.assert_not_called()
+        annotate.assert_called_once()
+
     def test_annotate_folder_blocked(self):
         state = tfp.DebugState()
         fake_dir = Path("/tmp/repo/src")
@@ -1562,6 +1600,20 @@ class TestTelevisionCommands(unittest.TestCase):
             tfp.run_tv_visible(["z.py", "a.py"], Path("/tmp"), sort="alpha")
 
         self.assertIn("termscope-alpha", run.call_args.args[0])
+
+    def test_footer_follows_annotator_nvim(self):
+        for annotator, expected in (("nvim", True), ("herdr-annotate", False)):
+            with self.subTest(annotator), \
+                 patch.object(tfp, "annotator_setting", return_value=annotator), \
+                 patch.object(tfp, "_television_path", return_value="tv"), \
+                 patch.object(tfp, "_television_is_supported", return_value=True), \
+                 patch.object(
+                     tfp.subprocess, "run",
+                     return_value=SimpleNamespace(returncode=0, stdout=""),
+                 ) as run:
+                tfp.run_tv_visible(["a.py"], Path("/tmp"))
+            command = run.call_args.args[0]
+            self.assertEqual("--preview-footer" in command, expected)
 
     def test_link_picker_disables_preview(self):
         with patch.object(tfp, "_television_path", return_value="tv"), \

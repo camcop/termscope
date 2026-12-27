@@ -193,7 +193,7 @@ File picker (Television):
 | --- | --- |
 | `Enter` | Open in a new Neovim split beside the source pane or on a new tab |
 | `Ctrl-O` | Open with the default app |
-| `Ctrl-Y` | Agent pane: send `/plannotator-annotate <file>`; shell pane: run `plannotator annotate <file>`. With `annotator = "herdr-annotate"` (Herdr only): open the file or folder in herdr-annotate's review pane beside the source pane |
+| `Ctrl-Y` | Agent pane: send `/plannotator-annotate <file>`; shell pane: run `plannotator annotate <file>`. With `annotator = "herdr-annotate"` (Herdr only): open the file or folder in herdr-annotate's review pane beside the source pane. With `annotator = "nvim"`: the same as `Enter` |
 | `Ctrl-S` | Cycle appearance order / alphabetical sort |
 
 On a URL row, `Enter` / `Ctrl-O` open it with the default opener and `Ctrl-Y`
@@ -289,7 +289,8 @@ line=...`) to open the file in the tab's sidebar nvim, and falls back to a
 split without it. `last-reply` in place of `pick` opens the agent's last reply
 (see [The agent's last reply](#the-agents-last-reply)). Set `HERDR_PLUGIN_CONFIG_DIR` in the layer's `env` to the
 folder holding `config.toml` for those settings. Ctrl-Y (annotate) isn't
-available in Rex.
+available in Rex, except with `annotator = "nvim"`, which makes it the same as
+Enter.
 
 ## Configuration
 
@@ -302,7 +303,7 @@ uses the defaults below.
 | --- | --- | --- | --- |
 | `open_target` | `split`, `tab`, `popup`, `sidebar` | `split` | `split` opens the file beside the source pane; `tab` opens it in a new tab; `popup` opens it inside the picker popup, which closes when nvim exits; `sidebar` opens it in the tab's [herdr-nvim](https://github.com/ChmaraX/herdr-nvim) sidebar (Herdr only), folders included, falling back to `split` for URLs or when herdr-nvim is not installed. |
 | `close_on_exit` | `true`, `false` | `false` | `true` launches nvim with `exec`, so the pane closes when nvim exits. |
-| `annotator` | `plannotator`, `herdr-annotate` | `plannotator` | What `Ctrl-Y` opens. `plannotator` sends `/plannotator-annotate` to an agent pane (needs Plannotator's agent integration). `herdr-annotate` opens [herdr-annotate](https://github.com/plannotator/herdr-annotate)'s terminal review pane (needs that plugin); its Send delivers the review to the source pane's agent, and folders work too. |
+| `annotator` | `plannotator`, `herdr-annotate`, `nvim` | `plannotator` | What `Ctrl-Y` opens. `plannotator` sends `/plannotator-annotate` to an agent pane (needs Plannotator's agent integration). `herdr-annotate` opens [herdr-annotate](https://github.com/plannotator/herdr-annotate)'s terminal review pane (needs that plugin); its Send delivers the review to the source pane's agent, and folders work too. `nvim` makes `Ctrl-Y` do what `Enter` does, so with `open_target = "sidebar"` the file opens in the herdr-nvim sidebar. |
 
 ```toml
 open_target = "tab"
