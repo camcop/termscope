@@ -193,7 +193,7 @@ File picker (Television):
 | --- | --- |
 | `Enter` | Open in a new Neovim split beside the source pane or on a new tab |
 | `Ctrl-O` | Open with the default app |
-| `Ctrl-Y` | Agent pane: send `/plannotator-annotate <file>`; shell pane: run `plannotator annotate <file>`. With `annotator = "herdr-annotate"` (Herdr only): open the file or folder in herdr-annotate's review pane beside the source pane. With `annotator = "nvim"`: the same as `Enter` |
+| `Ctrl-Y` | Agent pane: send `/plannotator-annotate <file>`; shell pane: run `plannotator annotate <file>`. With `annotator = "herdr-annotate"` (Herdr only): open the file or folder in herdr-annotate's review pane beside the source pane. With `annotator = "nvim"`: open it as `Enter` does. Each also copies the path |
 | `Ctrl-S` | Cycle appearance order / alphabetical sort |
 
 On a URL row, `Enter` / `Ctrl-O` open it with the default opener and `Ctrl-Y`
@@ -319,8 +319,12 @@ line=...`) to open the file in the tab's sidebar nvim, and falls back to a
 split without it. `last-reply` in place of `pick` opens the agent's last reply
 (see [The agent's last reply](#the-agents-last-reply)). Set `HERDR_PLUGIN_CONFIG_DIR` in the layer's `env` to the
 folder holding `config.toml` for those settings. Ctrl-Y (annotate) isn't
-available in Rex, except with `annotator = "nvim"`, which makes it the same as
-Enter.
+available in Rex, except with `annotator = "nvim"`, which makes it open the file
+as Enter does and copy its path.
+
+Links, and files opened with Ctrl-O, go to the program in `$BROWSER` when that is
+`rex-open`, as Rex sets it: they open on the computer the Rex app runs on, also from
+a host you reach over ssh or as a Rex host.
 
 `files` in place of `pick` opens the picker of
 [files the agent touched](#files-the-agent-touched), and `blocks` the one of

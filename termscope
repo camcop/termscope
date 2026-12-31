@@ -2638,6 +2638,17 @@ def choose_default_opener() -> list[str]:
     if os.environ.get("WSL_DISTRO_NAME"):
         return ["wslview"]
 
+    # Rex sets BROWSER to rex-open, which opens links and files on the computer
+    # the Rex app runs on. That is where the user is, so it goes before an
+    # xdg-open on this host. Any other BROWSER stands in for a missing one.
+    try:
+        browser = shlex.split(os.environ.get("BROWSER", ""))
+    except ValueError:
+        browser = []
+    if browser and shutil.which(browser[0]):
+        if Path(browser[0]).name == "rex-open" or not shutil.which("xdg-open"):
+            return browser
+
     return ["xdg-open"]
 
 
@@ -2833,6 +2844,7 @@ def _open_target(
         debug_dump(state)
         return
 
+    copy_path = mode == "annotate"
     if mode == "annotate" and annotator_setting() == "nvim":
         mode = "nvim"
     state.mode = mode
@@ -2845,11 +2857,12 @@ def _open_target(
 
     state.resolved_path = str(resolved)
     debug_dump(state)
-    try:
-        copy_to_clipboard(str(resolved))
-    except ClipboardError:
-        # Opening the file still proceeds when no clipboard tool is available.
-        pass
+    if copy_path:
+        try:
+            copy_to_clipboard(str(resolved))
+        except ClipboardError:
+            # Opening the file still proceeds when no clipboard tool is available.
+            pass
 
     if mode == "default":
         open_with_default_app(resolved)
@@ -3182,13 +3195,13 @@ def cmd_links(args: argparse.Namespace) -> None:
 
     state.resolved_path = selection
     state.mode = "url"
-    try:
-        status = copy_to_clipboard(selection)
-    except ClipboardError:
-        status = None
     debug_dump(state)
 
     if picker_result.key == "ctrl-y":
+        try:
+            status = copy_to_clipboard(selection)
+        except ClipboardError:
+            status = None
         show_message(clipboard_message(status), backend)
         return
 

@@ -1378,23 +1378,36 @@ class TestLineTargetPreservation(unittest.TestCase):
 
         mock_default.assert_called_once_with(fake_file)
 
-    def test_open_continues_when_clipboard_fails(self):
-        state = tfp.DebugState()
+    def _open_file(self, mode, **clipboard):
         fake_file = Path("/tmp/repo/src/main.py")
-
         with patch.object(tfp, "resolve_existing_path", return_value=fake_file), \
-             patch.object(tfp, "copy_to_clipboard", side_effect=tfp.ClipboardError("nope")), \
-             patch.object(tfp, "open_with_default_app") as mock_default:
+             patch.object(tfp, "annotator_setting", return_value="nvim"), \
+             patch.object(tfp, "copy_to_clipboard", **clipboard) as clip, \
+             patch.object(tfp, "open_with_default_app"), \
+             patch.object(tfp, "open_in_nvim_split") as nvim:
             tfp._open_target(
-                mode="default",
+                mode=mode,
                 target_text="src/main.py",
                 pane_path=Path("/tmp/repo"),
                 pane_id="%1",
                 search_root=Path("/tmp/repo"),
-                state=state,
+                state=tfp.DebugState(),
             )
+        return clip, nvim
 
-        mock_default.assert_called_once_with(fake_file)
+    def test_enter_and_ctrl_o_leave_the_clipboard_alone(self):
+        for mode in ("nvim", "default"):
+            with self.subTest(mode=mode):
+                self._open_file(mode)[0].assert_not_called()
+
+    def test_ctrl_y_copies_the_path_and_opens(self):
+        clip, nvim = self._open_file("annotate")
+        clip.assert_called_once_with("/tmp/repo/src/main.py")
+        nvim.assert_called_once()
+
+    def test_ctrl_y_opens_when_clipboard_fails(self):
+        _, nvim = self._open_file("annotate", side_effect=tfp.ClipboardError("nope"))
+        nvim.assert_called_once()
 
 
 class TestSortFileList(unittest.TestCase):
@@ -2071,17 +2084,28 @@ class TestChooseDefaultOpener(unittest.TestCase):
         finally:
             sys.platform = orig
 
+    def _linux(self, browser, *installed):
+        with patch.object(sys, "platform", "linux"), \
+             patch.dict(os.environ, {"BROWSER": browser}), \
+             patch.object(tfp.shutil, "which", side_effect=lambda exe: exe if exe in installed else None):
+            for name in ("WSL_DISTRO_NAME", "TERMSCOPE_OPENER"):
+                os.environ.pop(name, None)
+            return tfp.choose_default_opener()
+
     def test_linux(self):
-        orig = sys.platform
-        try:
-            sys.platform = "linux"
-            # Ensure WSL env is not set
-            wsl = os.environ.pop("WSL_DISTRO_NAME", None)
-            self.assertEqual(tfp.choose_default_opener(), ["xdg-open"])
-            if wsl is not None:
-                os.environ["WSL_DISTRO_NAME"] = wsl
-        finally:
-            sys.platform = orig
+        self.assertEqual(self._linux("", "xdg-open"), ["xdg-open"])
+        self.assertEqual(self._linux(""), ["xdg-open"])
+
+    def test_rex_opens_on_the_client(self):
+        self.assertEqual(self._linux("rex-open", "rex-open"), ["rex-open"])
+        self.assertEqual(self._linux("rex-open", "rex-open", "xdg-open"), ["rex-open"])
+        self.assertEqual(self._linux("/opt/rex-open", "/opt/rex-open", "xdg-open"), ["/opt/rex-open"])
+
+    def test_browser_stands_in_for_xdg_open(self):
+        self.assertEqual(self._linux("w3m -N", "w3m"), ["w3m", "-N"])
+        self.assertEqual(self._linux("w3m", "w3m", "xdg-open"), ["xdg-open"])
+        self.assertEqual(self._linux("gone"), ["xdg-open"])
+        self.assertEqual(self._linux("'"), ["xdg-open"])
 
 
 class TestOpenUrl(unittest.TestCase):
@@ -3301,9 +3325,9 @@ class TestLinkPickerCopy(unittest.TestCase):
         opener.assert_not_called()
         self.assertEqual(message.call_args.args[0], "Link sent to terminal clipboard")
 
-    def test_enter_opens_when_copy_fails(self):
-        opener, clip, message = self._run("enter", copy_error=True)
-        clip.assert_called_once_with("https://example.com")
+    def test_enter_only_opens(self):
+        opener, clip, message = self._run("enter")
+        clip.assert_not_called()
         opener.assert_called_once_with("https://example.com")
         message.assert_not_called()
 
