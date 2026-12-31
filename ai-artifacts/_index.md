@@ -12,7 +12,11 @@ Deeper agent docs (context glossaries, ADRs, architecture notes) should grow in 
 
 ## Clipboard
 
-`copy_to_clipboard` tries `pbcopy` on macOS, `wl-copy` when `WAYLAND_DISPLAY` is set, then `xclip -selection clipboard` and `xsel --clipboard --input` when `DISPLAY` is set. If those fail, or when there is no display, it writes OSC 52 (`ESC ] 52 ; c ; <base64> BEL`) to `/dev/tty`. A set `TMUX` variable wraps that write in a tmux DCS passthrough. Base64 longer than 100 KB is refused. The function returns `"copied"` when a native tool exits 0 and `"sent"` after an OSC 52 write, which the terminal cannot confirm. Ctrl-Y shows "Link copied to clipboard", "Link sent to terminal clipboard", or "Could not copy link to clipboard". Opening a file still proceeds when the path copy fails.
+`copy_to_clipboard` tries `pbcopy` on macOS, `wl-copy` when `WAYLAND_DISPLAY` is set, then `xclip -selection clipboard` and `xsel --clipboard --input` when `DISPLAY` is set. If those fail, or when there is no display, it writes OSC 52 (`ESC ] 52 ; c ; <base64> BEL`) to `/dev/tty`. A set `TMUX` variable wraps that write in a tmux DCS passthrough. Base64 longer than 100 KB is refused. The function returns `"copied"` when a native tool exits 0 and `"sent"` after an OSC 52 write, which the terminal cannot confirm. Ctrl-Y shows "Link copied to clipboard", "Link sent to terminal clipboard", or "Could not copy link to clipboard". Only Ctrl-Y copies: Enter and Ctrl-O leave the clipboard alone. On a file with `annotator = "nvim"`, Ctrl-Y copies the path and opens the file, which still proceeds when the copy fails.
+
+## Opening links and files outside nvim
+
+`choose_default_opener` picks `TERMSCOPE_OPENER`, then `open` on macOS, `wslview` on WSL, `$BROWSER` when it is `rex-open`, and `xdg-open`. Another `$BROWSER` is used only without an `xdg-open`. Rex sets `BROWSER=rex-open` in its panes; it opens the link or file on the computer the Rex app runs on, and a headless host has no `xdg-open`.
 
 ## Pane capture (Herdr)
 
