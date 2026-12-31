@@ -1,0 +1,33 @@
+[metadata]
+name = "termscope-files"
+description = "Pick a file the agent touched, or any in the repo"
+
+[source]
+shell = "bash"
+command = [
+  { name = "Touched first", run = "cat \"$TERMSCOPE_APPEARANCE_CANDIDATES\"" },
+  { name = "Alphabetical", run = "cat \"$TERMSCOPE_ALPHA_CANDIDATES\"" },
+]
+display = "{split:\\t:1..}"
+output = "{split:\\t:0}"
+no_sort = false
+frecency = false
+
+[keybindings]
+ctrl-s = "cycle_sources"
+
+[preview]
+shell = "bash"
+command = "\"$TERMSCOPE_PYTHON\" \"$TERMSCOPE_SCRIPT\" preview --pane-path \"$TERMSCOPE_PANE_PATH\" {split:\\t:0}"
+
+[ui]
+layout = "landscape"
+input_prompt = "> "
+
+[ui.preview_panel]
+size = 60
+footer = "Enter  Neovim  ·  Ctrl-O  Default app  ·  Ctrl-Y  Plannotator"
+border_type = "rounded"
+
+[ui.results_panel]
+border_type = "rounded"

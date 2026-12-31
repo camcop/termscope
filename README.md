@@ -214,6 +214,19 @@ Link picker:
 | `Ctrl-Y` | Copy URL, or send OSC 52 to the terminal |
 | `Ctrl-S` | Cycle appearance order / alphabetical sort |
 
+### Files the agent touched
+
+`termscope files` lists the files the tab's agent read, wrote or edited, the
+latest first, then every file in the repo. Type to search all of them. Unlike
+`pick` it doesn't read the screen, so a file that has scrolled away is still
+there. Keys are the same as in the file picker.
+
+Files come from the agent's session transcript (Claude Code, pi or Codex) and
+from git: what isn't committed, or was committed since the session began. Edits
+an agent makes in a shell are found that way, in other repos the session names
+too. Without an agent in the tab it lists uncommitted files, then the repo.
+There is no Herdr action for it: herdr-nvim's `pick-file` does the same there.
+
 ### The agent's last reply
 
 `termscope.last-reply` saves the agent's latest message to a Markdown file and
@@ -291,6 +304,8 @@ split without it. `last-reply` in place of `pick` opens the agent's last reply
 folder holding `config.toml` for those settings. Ctrl-Y (annotate) isn't
 available in Rex, except with `annotator = "nvim"`, which makes it the same as
 Enter.
+
+`files` in place of `pick` opens the files picker below.
 
 ## Configuration
 

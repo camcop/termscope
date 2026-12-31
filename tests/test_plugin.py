@@ -38,6 +38,13 @@ class TestManifest(unittest.TestCase):
             self.assertEqual(pane["width"], "80%")
             self.assertEqual(pane["height"], "60%")
 
+    def test_files_channel_ranks_by_match(self):
+        channel = tomllib.loads((ROOT / "cable" / "termscope-files.toml").read_text())
+        self.assertEqual(channel["metadata"]["name"], "termscope-files")
+        self.assertFalse(channel["source"]["no_sort"])
+        self.assertFalse(channel["source"]["frecency"])
+        self.assertEqual(channel["source"]["output"], "{split:\\t:0}")
+
     def test_television_channels_preserve_both_orders(self):
         appearance = tomllib.loads((ROOT / "cable" / "termscope-appearance.toml").read_text())
         alpha = tomllib.loads((ROOT / "cable" / "termscope-alpha.toml").read_text())
