@@ -58,8 +58,11 @@ jobs:
 
           for path in Path('cable').glob('termscope-*.toml'):
               channel = tomllib.loads(path.read_text())
-              assert len(channel['source']['command']) == 2
-              # The files picker holds a whole repo, so typing ranks by match.
-              assert channel['source']['no_sort'] is (path.stem != 'termscope-files')
+              # Code blocks have one order: the latest first.
+              if path.stem != 'termscope-blocks':
+                  assert len(channel['source']['command']) == 2
+              # A whole repo, or whole code blocks, to search: typing ranks by match.
+              ranked = path.stem in ('termscope-files', 'termscope-blocks')
+              assert channel['source']['no_sort'] is not ranked
               assert channel['source']['frecency'] is False
           PY

@@ -1773,6 +1773,93 @@ def list_repo_files(search_root: Path, limit: int = 5000) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
+# Code blocks in the agent's replies
+# --------------------------------------------------------------------------- #
+
+BLOCKS_TRANSCRIPT_BYTES = 32_000_000
+BLOCK_LABEL_LENGTH = 1000
+# A fence may be indented (in a list); info after backticks can't hold a backtick.
+_FENCE_RE = re.compile(r"^([ \t]*)(`{3,}(?=[^`]*$)|~{3,})[ \t]*([^\s`{]*)")
+_LANGUAGE_SUFFIXES = {
+    "bash": "sh", "shell": "sh", "zsh": "sh", "python": "py", "javascript": "js",
+    "typescript": "ts", "ruby": "rb", "rust": "rs", "markdown": "md", "kotlin": "kt",
+}
+
+
+@dataclass
+class CodeBlock:
+    text: str
+    language: str = ""
+    written: float = 0.0
+
+
+def code_blocks(markdown: str) -> list[tuple[str, str]]:
+    """(language, text) of each fenced code block, without the fence's own indent."""
+    blocks: list[tuple[str, str]] = []
+    fence = indent = language = ""
+    body: list[str] = []
+    for line in markdown.splitlines():
+        if not fence:
+            opening = _FENCE_RE.match(line)
+            if opening:
+                indent, fence, language = opening.groups()
+                body = []
+            continue
+        closing = line.strip()
+        if len(closing) >= len(fence) and not closing.strip(fence[0]):
+            blocks.append((language, "\n".join(body)))
+            fence = ""
+            continue
+        own = len(line) - len(line.lstrip(" \t"))
+        body.append(line[min(own, len(indent)):])
+    if fence:  # never closed: the block runs to the end
+        blocks.append((language, "\n".join(body)))
+    return [(language, text.strip("\n")) for language, text in blocks if text.strip()]
+
+
+def session_code_blocks(path: Path) -> list[CodeBlock]:
+    """The code blocks of the agent's replies in a transcript, the latest reply's first.
+
+    Blocks of one message keep their order. A block written twice is listed once,
+    where it was written last.
+    """
+    found: dict[str, CodeBlock] = {}
+    for record in reversed(read_transcript_records(path, BLOCKS_TRANSCRIPT_BYTES)[0]):
+        reply = _reply_in_record(record)
+        for language, text in code_blocks(reply[1]) if reply else []:
+            found.setdefault(text, CodeBlock(text, language, _record_time(record)))
+    return list(found.values())
+
+
+def _age(seconds: float) -> str:
+    minutes = max(0, int(seconds // 60))
+    if minutes < 60:
+        return f"{minutes}m"
+    return f"{minutes // 60}h" if minutes < 48 * 60 else f"{minutes // 1440}d"
+
+
+def block_label(block: CodeBlock, now: float) -> str:
+    """One line for the picker: the block's age, then its lines, so all of it is searchable."""
+    lines = (" ".join(line.split()) for line in block.text.splitlines())
+    text = " \u21b5 ".join(line for line in lines if line)[:BLOCK_LABEL_LENGTH]
+    return f"{_age(now - block.written):>3}  {text}" if block.written else text
+
+
+def write_blocks(blocks: list[CodeBlock], folder: Path) -> dict[str, CodeBlock]:
+    """Write each block to a file for the preview, whose suffix sets the highlighting."""
+    written = {}
+    for number, block in enumerate(blocks):
+        language = block.language.lower()
+        suffix = _LANGUAGE_SUFFIXES.get(language, language)
+        if not re.fullmatch(r"[a-z0-9]{1,12}", suffix):
+            suffix = "txt"
+        path = folder / f"{number}.{suffix}"
+        path.write_text(block.text + "\n", encoding="utf-8")
+        written[str(path)] = block
+    return written
+
+
+# --------------------------------------------------------------------------- #
 # Files the agent touched
 # --------------------------------------------------------------------------- #
 
@@ -2202,10 +2289,18 @@ def decode_candidate(encoded: str) -> str:
 
 
 def _write_candidate_file(
-    path: Path, candidates: list[str], titles: dict[str, str] | None = None
+    path: Path,
+    candidates: list[str],
+    titles: dict[str, str] | None = None,
+    labels: dict[str, str] | None = None,
 ) -> None:
+    """One line per candidate: its id, then what the picker shows for it.
+
+    A title goes before the candidate; a label replaces it.
+    """
     records = [
-        f"{encode_candidate(candidate)}\t{_with_title(candidate, titles)}"
+        f"{encode_candidate(candidate)}\t"
+        f"{(labels or {}).get(candidate) or _with_title(candidate, titles)}"
         for candidate in candidates
     ]
     content = "\n".join(records)
@@ -2337,6 +2432,7 @@ def _run_tv(
     preview: bool = True,
     channel: str = "",
     titles: dict[str, str] | None = None,
+    labels: dict[str, str] | None = None,
 ) -> PickerResult | None:
     input_lines = [candidate for candidate in candidates if candidate.strip()]
     if not input_lines:
@@ -2355,7 +2451,7 @@ def _run_tv(
         temp_path = Path(temp_dir)
         appearance_path = temp_path / "appearance.txt"
         alpha_path = temp_path / "alpha.txt"
-        _write_candidate_file(appearance_path, input_lines, titles)
+        _write_candidate_file(appearance_path, input_lines, titles, labels)
         by_name = sorted(input_lines, key=lambda c: _with_title(c, titles).lower())
         _write_candidate_file(alpha_path, by_name, titles)
 
@@ -2390,7 +2486,7 @@ def _run_tv(
         if preview:
             # Wrap long lines instead of cutting them off at the right edge.
             command.append("--preview-word-wrap")
-            if annotator_setting() == "nvim":
+            if annotator_setting() == "nvim" and channel != "termscope-blocks":
                 command.extend(["--preview-footer", NVIM_ANNOTATOR_FOOTER])
         else:
             command.append("--no-preview")
@@ -2506,6 +2602,17 @@ def run_tv_files(candidates: list[str], search_root: Path) -> PickerResult | Non
         ("ctrl-o", "ctrl-y"),
         cwd=search_root,
         channel="termscope-files",
+    )
+
+
+def run_tv_blocks(labels: dict[str, str]) -> PickerResult | None:
+    """Code blocks, each a file for the preview, shown by its label."""
+    return _run_tv(
+        list(labels),
+        "Code blocks, latest first",
+        ("ctrl-y",),
+        channel="termscope-blocks",
+        labels=labels,
     )
 
 
@@ -3145,6 +3252,48 @@ def cmd_files(args: argparse.Namespace) -> None:
     _open_target(mode, selection, source, pane_id, search_root, state=state, backend=backend)
 
 
+def _no_reply_message(
+    backend: MultiplexerBackend, transcript: Path | None, what: str, nothing: str
+) -> str:
+    """Why there is nothing to show from the agent's replies."""
+    if backend.name == "tmux":
+        return f"termscope: {what} Herdr or Rex"
+    if transcript is None:
+        return "termscope: no agent session found in this tab"
+    return f"termscope: {nothing}"
+
+
+def cmd_blocks(args: argparse.Namespace) -> None:
+    """Pick a code block from the replies of the tab's agent and copy it as written."""
+    pane_id = args.pane_id
+    backend = choose_backend(args.multiplexer, pane_id)
+    transcript = tab_transcript(backend, pane_id)
+    blocks = session_code_blocks(transcript) if transcript else []
+    log_event(
+        "blocks_start", pane_id=pane_id, transcript=str(transcript),
+        candidate_count=len(blocks), backend=backend.name,
+    )
+    if not blocks:
+        show_message(_no_reply_message(
+            backend, transcript, "code blocks need", "no code blocks in the agent's replies"
+        ), backend)
+        sys.exit(1)
+
+    now = time.time()
+    with tempfile.TemporaryDirectory(prefix="termscope-blocks-") as folder:
+        files = write_blocks(blocks, Path(folder))
+        result = run_tv_blocks({path: block_label(b, now) for path, b in files.items()})
+    if result is None or not result.selection:
+        return
+    try:
+        # No newline at the end: pasted in a shell, it would run the last line.
+        status = copy_to_clipboard(files[result.selection].text)
+    except ClipboardError:
+        show_message("termscope: could not copy the code block", backend)
+        sys.exit(1)
+    log_event("blocks_copied", pane_id=pane_id, status=status)
+
+
 def cmd_last_reply(args: argparse.Namespace) -> None:
     """Open the last reply of the tab's agent in nvim, where it can be commented on."""
     pane_path = Path(args.pane_path)
@@ -3155,13 +3304,9 @@ def cmd_last_reply(args: argparse.Namespace) -> None:
     reply = last_reply(transcript) if transcript else ""
     log_event("last_reply", pane_id=pane_id, transcript=str(transcript), length=len(reply))
     if not reply:
-        if backend.name == "tmux":
-            message = "termscope: the last reply needs Herdr or Rex"
-        elif transcript is None:
-            message = "termscope: no agent session found in this tab"
-        else:
-            message = "termscope: the agent hasn't replied yet"
-        show_message(message, backend)
+        show_message(_no_reply_message(
+            backend, transcript, "the last reply needs", "the agent hasn't replied yet"
+        ), backend)
         sys.exit(1)
     source = resolve_source_pane_path(pane_path, pane_id, backend)
     open_in_nvim_split(save_reply(reply), "", source, pane_id, backend)
@@ -3271,6 +3416,11 @@ def main() -> None:
     files_parser.add_argument("--pane-id", required=True)
     files_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "rex", "auto"], default="auto")
 
+    blocks_parser = subparsers.add_parser("blocks")
+    blocks_parser.add_argument("--pane-path", required=True)
+    blocks_parser.add_argument("--pane-id", required=True)
+    blocks_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "rex", "auto"], default="auto")
+
     # Internal: the detached half of a folder pick with open_target = "sidebar".
     sidebar_folder_parser = subparsers.add_parser("sidebar-folder")
     sidebar_folder_parser.add_argument("--folder", required=True)
@@ -3303,6 +3453,8 @@ def main() -> None:
         cmd_last_reply(args)
     elif args.command == "files":
         cmd_files(args)
+    elif args.command == "blocks":
+        cmd_blocks(args)
     elif args.command == "sidebar-folder":
         cmd_sidebar_folder(args)
     elif args.command == "sidebar-focus":

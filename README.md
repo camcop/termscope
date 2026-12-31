@@ -231,6 +231,19 @@ an agent makes in a shell are found that way, in other repos the session names
 too. Without an agent in the tab it lists uncommitted files, then the repo.
 There is no Herdr action for it: herdr-nvim's `pick-file` does the same there.
 
+### Copy a code block from an earlier reply
+
+`termscope blocks` lists the code blocks in the replies of the tab's agent, the
+latest reply first, with their age and a preview. `Enter` (or `Ctrl-Y`) copies
+one. Type to search their whole text.
+
+Blocks come from the agent's session transcript (Claude Code, pi or Codex), so a
+copied command has no indent from the agent's screen and no line break where it
+wrapped. There is no newline at the end, so pasting into a shell doesn't run the
+last line. A block the agent wrote twice is listed once. The clipboard is reached
+as in [the link picker](#use-it). Herdr and Rex only, as for the last reply; there
+is no Herdr action for it yet.
+
 ### The agent's last reply
 
 `termscope.last-reply` saves the agent's latest message to a Markdown file and
@@ -309,7 +322,11 @@ folder holding `config.toml` for those settings. Ctrl-Y (annotate) isn't
 available in Rex, except with `annotator = "nvim"`, which makes it the same as
 Enter.
 
-`files` in place of `pick` opens the files picker below.
+`files` in place of `pick` opens the picker of
+[files the agent touched](#files-the-agent-touched), and `blocks` the one of
+[code blocks](#copy-a-code-block-from-an-earlier-reply). Without a code block to
+show, or when the copy fails, `blocks` prints why and exits 1: keep the layer
+open a moment then (`|| sleep 3`).
 
 ## Configuration
 
