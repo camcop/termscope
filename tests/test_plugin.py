@@ -45,6 +45,14 @@ class TestManifest(unittest.TestCase):
         self.assertFalse(channel["source"]["frecency"])
         self.assertEqual(channel["source"]["output"], "{split:\\t:0}")
 
+    def test_blocks_channel_copies_and_ranks_by_match(self):
+        channel = tomllib.loads((ROOT / "cable" / "termscope-blocks.toml").read_text())
+        self.assertEqual(channel["metadata"]["name"], "termscope-blocks")
+        self.assertFalse(channel["source"]["no_sort"])
+        self.assertFalse(channel["source"]["frecency"])
+        self.assertEqual(channel["source"]["output"], "{split:\\t:0}")
+        self.assertEqual(channel["ui"]["preview_panel"]["footer"], "Enter  Copy")
+
     def test_television_channels_preserve_both_orders(self):
         appearance = tomllib.loads((ROOT / "cable" / "termscope-appearance.toml").read_text())
         alpha = tomllib.loads((ROOT / "cable" / "termscope-alpha.toml").read_text())

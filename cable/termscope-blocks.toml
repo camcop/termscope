@@ -1,0 +1,27 @@
+[metadata]
+name = "termscope-blocks"
+description = "Copy a code block from the agent's replies"
+
+[source]
+shell = "bash"
+command = "cat \"$TERMSCOPE_APPEARANCE_CANDIDATES\""
+display = "{split:\\t:1..}"
+output = "{split:\\t:0}"
+no_sort = false
+frecency = false
+
+[preview]
+shell = "bash"
+command = "\"$TERMSCOPE_PYTHON\" \"$TERMSCOPE_SCRIPT\" preview --pane-path \"$TERMSCOPE_PANE_PATH\" {split:\\t:0}"
+
+[ui]
+layout = "landscape"
+input_prompt = "> "
+
+[ui.preview_panel]
+size = 60
+footer = "Enter  Copy"
+border_type = "rounded"
+
+[ui.results_panel]
+border_type = "rounded"

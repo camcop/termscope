@@ -3571,6 +3571,109 @@ class TestLastReply(unittest.TestCase):
         self.assertEqual(tfp.TmuxBackend().agent_sessions("%1"), [])
 
 
+class TestCodeBlocks(unittest.TestCase):
+    """Code blocks of the agent's replies, from its transcript to the clipboard."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        env = patch.dict(tfp.os.environ, {"TERMSCOPE_LOG": str(self.base / "termscope.log")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _transcript(self, *texts, **extra):
+        path = self.base / "t.jsonl"
+        path.write_text("".join(json.dumps({
+            "type": "assistant", "timestamp": f"2026-01-01T00:00:{n:02d}.000Z", **extra,
+            "message": {"id": f"m{n}", "role": "assistant", "content": [{"type": "text", "text": text}]},
+        }) + "\n" for n, text in enumerate(texts)), encoding="utf-8")
+        return path
+
+    def test_text_is_as_written(self):
+        long = "find . -name '*.gz' | " + "sort | " * 40 + "head"
+        text = f"Run:\n\n```bash\nsudo bash <<'EOF'\n  {long}\n\nEOF\n```\nDone."
+        self.assertEqual(tfp.code_blocks(text), [("bash", f"sudo bash <<'EOF'\n  {long}\n\nEOF")])
+
+    def test_fence_in_a_list_loses_only_the_lists_indent(self):
+        text = "1. Do:\n\n   ```python\n   if x:\n       y()\n z\n   ```\n2. Next"
+        self.assertEqual(tfp.code_blocks(text), [("python", "if x:\n    y()\nz")])
+
+    def test_longer_and_tilde_fences_hold_other_fences(self):
+        self.assertEqual(tfp.code_blocks("````md\n```sh\nls\n```\n````"), [("md", "```sh\nls\n```")])
+        self.assertEqual(tfp.code_blocks("~~~\n```\n~~~"), [("", "```")])
+
+    def test_what_is_not_a_block(self):
+        self.assertEqual(tfp.code_blocks("```inline``` and `code`\ntext"), [])
+        self.assertEqual(tfp.code_blocks("```sh\n\n```"), [])
+
+    def test_unclosed_fence_runs_to_the_end(self):
+        self.assertEqual(tfp.code_blocks("```sh\nls\npwd"), [("sh", "ls\npwd")])
+
+    def test_latest_reply_first_and_a_repeat_once(self):
+        path = self._transcript("```\nold\n```", "```\na\n```\n```\nb\n```", "no code", "```\nold\n```")
+        self.assertEqual([b.text for b in tfp.session_code_blocks(path)], ["old", "a", "b"])
+        subagent = self._transcript("```\nx\n```", isSidechain=True)
+        self.assertEqual(tfp.session_code_blocks(subagent), [])
+
+    def test_label_is_one_line_with_the_age(self):
+        block = tfp.CodeBlock("a \\\n\tb\n\nc", "sh", 1000.0)
+        self.assertEqual(tfp.block_label(block, 1000.0 + 5 * 60), " 5m  a \\ \u21b5 b \u21b5 c")
+        self.assertEqual([tfp._age(s) for s in (-5, 3 * 3600, 3 * 86400)], ["0m", "3h", "3d"])
+        self.assertEqual(tfp.block_label(tfp.CodeBlock("a"), 0), "a")
+
+    def test_preview_files_take_a_safe_suffix(self):
+        blocks = [tfp.CodeBlock("x", lang) for lang in ("Bash", "json", "", "../../etc")]
+        names = [Path(p).name for p in tfp.write_blocks(blocks, self.base)]
+        self.assertEqual(names, ["0.sh", "1.json", "2.txt", "3.txt"])
+
+    def test_candidate_file_shows_a_label_instead_of_the_candidate(self):
+        path = self.base / "c.txt"
+        tfp._write_candidate_file(path, ["/tmp/0.sh"], labels={"/tmp/0.sh": "ls"})
+        self.assertEqual(path.read_text(), f"{tfp.encode_candidate('/tmp/0.sh')}\tls\n")
+
+    def _pick(self, transcript, choose=0, key="", copy_error=None):
+        backend = tfp.RexBackend()
+        sessions = [("block:src", {"agent": "pi", "kind": "path", "value": str(transcript)})] if transcript else []
+        args = SimpleNamespace(pane_path="/repo", pane_id="block:src", multiplexer="rex")
+
+        def run(labels):
+            return tfp.PickerResult(key, "" if choose is None else list(labels)[choose])
+
+        with patch.object(tfp, "choose_backend", return_value=backend), \
+                patch.object(backend, "agent_sessions", return_value=sessions), \
+                patch.object(tfp, "run_tv_blocks", side_effect=run), \
+                patch.object(tfp, "show_message") as message, \
+                patch.object(tfp, "copy_to_clipboard", return_value="sent", side_effect=copy_error) as copy:
+            code = 0
+            try:
+                tfp.cmd_blocks(args)
+            except SystemExit as exc:
+                code = exc.code
+        return code, copy, message
+
+    def test_enter_and_ctrl_y_copy_the_block_without_a_last_newline(self):
+        path = self._transcript("```sh\nls\npwd\n```", "```sh\nnew\n```")
+        for key in ("", "ctrl-y"):
+            code, copy, message = self._pick(path, choose=1, key=key)
+            self.assertEqual(code, 0)
+            copy.assert_called_once_with("ls\npwd")
+            message.assert_not_called()
+
+    def test_cancel_copies_nothing(self):
+        code, copy, _ = self._pick(self._transcript("```\nls\n```"), choose=None)
+        self.assertEqual(code, 0)
+        copy.assert_not_called()
+
+    def test_says_what_went_wrong(self):
+        code, _, message = self._pick(None)
+        self.assertEqual((code, message.call_args.args[0]), (1, "termscope: no agent session found in this tab"))
+        code, _, message = self._pick(self._transcript("no code"))
+        self.assertEqual((code, message.call_args.args[0]), (1, "termscope: no code blocks in the agent's replies"))
+        code, _, message = self._pick(self._transcript("```\nls\n```"), copy_error=tfp.ClipboardError("x"))
+        self.assertEqual((code, message.call_args.args[0]), (1, "termscope: could not copy the code block"))
+
+
 class TestAgentTranscriptRejoin(unittest.TestCase):
     """Agents that wrap their own output: rejoin URLs and paths using the session transcript."""
 
