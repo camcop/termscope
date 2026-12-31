@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -3305,6 +3306,101 @@ class TestLinkPickerCopy(unittest.TestCase):
         clip.assert_called_once_with("https://example.com")
         opener.assert_called_once_with("https://example.com")
         message.assert_not_called()
+
+
+class TestFilesPicker(unittest.TestCase):
+    """Files the agent touched, from its transcript and git, then the repo's."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name).resolve()
+        env = patch.dict(tfp.os.environ, {
+            "TERMSCOPE_LOG": str(self.base / "cache" / "termscope.log"),
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.repo = self._repo("repo", ["a.py", "b.py", "old.py", "sub/a.py"])
+
+    def _git(self, repo, *args):
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                       check=True, capture_output=True,
+                       env={**os.environ, "GIT_COMMITTER_DATE": "@1000 +0000", "GIT_AUTHOR_DATE": "@1000 +0000"})
+
+    def _repo(self, name, files):
+        repo = self.base / name
+        for file in files:
+            (repo / file).parent.mkdir(parents=True, exist_ok=True)
+            (repo / file).write_text("x\n")
+            os.utime(repo / file, (1000, 1000))
+        self._git(repo, "init", "-q")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-q", "-m", "x")
+        return repo
+
+    def _claude(self, *calls):
+        path = self.base / "t.jsonl"
+        path.write_text("".join(json.dumps({
+            "type": "assistant", "timestamp": f"2026-01-01T00:00:{n:02d}.000Z",
+            "message": {"content": [{"type": "tool_use", "name": tool, "input": given}]},
+        }) + "\n" for n, (tool, given) in enumerate(calls)))
+        return path
+
+    def _shown(self, transcript):
+        return [tfp.display_from_root(p, self.repo)
+                for p in tfp.touched_files(transcript, self.repo, self.repo)]
+
+    def test_tool_calls_latest_first_without_missing_files(self):
+        t = self._claude(("Read", {"file_path": str(self.repo / "a.py")}),
+                         ("Edit", {"file_path": str(self.repo / "b.py")}),
+                         ("Write", {"file_path": str(self.repo / "gone.py")}),
+                         ("Grep", {"path": str(self.repo / "old.py")}),
+                         ("Read", {"file_path": str(self.repo / "a.py")}))
+        self.assertEqual(self._shown(t), ["a.py", "b.py"])
+
+    def test_pi_and_codex_calls(self):
+        pi = {"type": "message", "message": {"content": [
+            {"type": "toolCall", "name": "edit", "arguments": {"path": "a.py"}}]}}
+        codex = {"type": "response_item", "payload": {"type": "custom_tool_call", "input":
+                 "*** Begin Patch\n*** Update File: b.py\n@@\n*** Add File: c d.py\\n+x"}}
+        self.assertEqual(tfp._touched_in_record(pi), ["a.py"])
+        self.assertEqual(tfp._touched_in_record(codex), ["b.py", "c d.py"])
+
+    def test_shell_edits_come_from_git(self):
+        (self.repo / "a.py").write_text("changed\n")
+        (self.repo / "new.py").write_text("new\n")
+        os.utime(self.repo / "a.py", (3000, 3000))
+        os.utime(self.repo / "new.py", (4000, 4000))
+        self.assertEqual(self._shown(None), ["new.py", "a.py"])
+
+    def test_other_repos_count_only_files_the_session_names(self):
+        other = self._repo("other", ["mine.py", "theirs.py"])
+        for file in ("mine.py", "theirs.py"):
+            (other / file).write_text("changed\n")
+        t = self._claude(("Bash", {"command": f"sed -i s/x/y/ {other}/mine.py"}))
+        self.assertEqual([Path(p).name for p in tfp.touched_files(t, self.repo, self.repo)], ["mine.py"])
+
+    def _pick(self, selection, key=""):
+        backend = tfp.RexBackend()
+        args = SimpleNamespace(pane_path=str(self.repo / "sub"), pane_id="block:src", multiplexer="rex")
+        (self.repo / "b.py").write_text("changed\n")
+        with patch.object(tfp, "choose_backend", return_value=backend), \
+                patch.object(backend, "agent_sessions", return_value=[]), \
+                patch.object(tfp, "list_repo_files", return_value=["sub/", "sub/a.py", "b.py", "a.py"]), \
+                patch.object(tfp, "run_tv_files", return_value=tfp.PickerResult(key, selection)) as run, \
+                patch.object(tfp, "copy_to_clipboard"), \
+                patch.object(tfp, "open_in_nvim_split") as opened:
+            tfp.cmd_files(args)
+        return run.call_args.args[0], opened
+
+    def test_picker_lists_touched_then_repo_and_opens_from_the_root(self):
+        candidates, opened = self._pick("a.py")
+        self.assertEqual(candidates, ["b.py", "a.py", "sub/a.py"])
+        self.assertEqual(opened.call_args.args[0], self.repo / "a.py")  # not sub/a.py
+
+    def test_cancel_opens_nothing(self):
+        self._pick("")[1].assert_not_called()
 
 
 class TestLastReply(unittest.TestCase):

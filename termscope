@@ -1667,7 +1667,7 @@ def merge_link_candidates(candidates: list[str], screen_text: str) -> list[str]:
 # File indexing
 # --------------------------------------------------------------------------- #
 
-def list_repo_files(search_root: Path) -> list[str]:
+def list_repo_files(search_root: Path, limit: int = 5000) -> list[str]:
     # Skip home directory — too large to index.
     home = Path.home()
     try:
@@ -1705,7 +1705,114 @@ def list_repo_files(search_root: Path) -> list[str]:
         return []
     lines = [ln.rstrip("\n") for ln in result.stdout.splitlines() if ln.rstrip("\n")]
     # Bound scan cost and picker startup time on very large repositories.
-    return lines[:5000]
+    return lines[:limit]
+
+
+# --------------------------------------------------------------------------- #
+# Files the agent touched
+# --------------------------------------------------------------------------- #
+
+FILES_TRANSCRIPT_BYTES = 32_000_000
+FILES_REPO_LIMIT = 100_000
+FILES_OTHER_REPOS = 8
+_FILE_TOOLS = {"read", "write", "edit", "multiedit", "notebookedit"}
+# Codex edits with a patch, inside a call's text, where a newline may be escaped.
+_PATCHED_FILE_RE = re.compile(r"\*\*\* (?:Add|Update) File: (.+?)(?=\\n|[\n\"]|$)")
+
+
+def _touched_in_record(record: object) -> list[str]:
+    """The paths a transcript record's tool calls read, wrote or edited."""
+    if not isinstance(record, dict):
+        return []
+    if record.get("type") == "response_item":  # Codex
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            return []
+        text = payload.get("input") or payload.get("arguments")
+        return _PATCHED_FILE_RE.findall(text) if isinstance(text, str) else []
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    paths = []
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict) or block.get("type") not in ("tool_use", "toolCall"):
+            continue
+        given = block.get("input") or block.get("arguments")  # Claude Code, pi
+        if str(block.get("name")).lower() not in _FILE_TOOLS or not isinstance(given, dict):
+            continue
+        path = given.get("file_path") or given.get("notebook_path") or given.get("path")
+        if isinstance(path, str) and path:
+            paths.append(path)
+    return paths
+
+
+def _record_time(record: object) -> float:
+    stamp = record.get("timestamp") if isinstance(record, dict) else None
+    try:
+        return datetime.fromisoformat(stamp).timestamp() if isinstance(stamp, str) else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _git_paths(repo: Path, *args: str) -> list[str]:
+    """The NUL-separated output of a git command, [] when it fails."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, timeout=5, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode != 0:
+        return []
+    return [part for part in os.fsdecode(result.stdout).split("\0") if part.strip()]
+
+
+def _git_changed(repo: Path, since: float) -> list[str]:
+    """Absolute paths of files not committed in repo, or committed after `since`."""
+    changed = _git_paths(repo, "diff", "--name-only", "--relative", "-z", "HEAD")
+    changed += _git_paths(repo, "ls-files", "--others", "--exclude-standard", "-z")
+    if since:
+        changed += _git_paths(
+            repo, "log", f"--since=@{int(since)}", "--name-only", "--relative", "--format=", "-z"
+        )
+    return [os.path.normpath(os.path.join(repo, path.strip("\n"))) for path in changed]
+
+
+def touched_files(transcript: Path | None, pane_path: Path, search_root: Path) -> list[str]:
+    """Existing files touched in the agent's session, absolute, the latest first.
+
+    What its file tools name, plus what git says changed (not committed, or
+    committed since the session began), for edits made in a shell: in the pane's
+    repo, and in the others the session names, where only a changed file it also
+    names counts, since another session may be at work there.
+    """
+    when: dict[str, float] = {}
+    began = 0.0
+    if transcript:
+        for record in read_transcript_records(transcript, FILES_TRANSCRIPT_BYTES)[0]:
+            at = _record_time(record)
+            began = began or at
+            for path in _touched_in_record(record):
+                full = os.path.normpath(os.path.join(pane_path, os.path.expanduser(path)))
+                when[full] = max(at, when.get(full, 0.0))
+
+    text = read_transcript_text(transcript, FILES_TRANSCRIPT_BYTES) if transcript else ""
+    others = [r for r in TranscriptPaths([text]).repo_roots() if r != str(search_root)]
+    for repo in [str(search_root), *others[:FILES_OTHER_REPOS]]:
+        for path in _git_changed(Path(repo), began):
+            if repo != str(search_root) and os.path.basename(path) not in text:
+                continue
+            try:
+                when[path] = max(os.stat(path).st_mtime, when.get(path, 0.0))
+            except OSError:
+                continue  # deleted
+    return sorted((p for p in when if os.path.isfile(p)), key=when.__getitem__, reverse=True)
+
+
+def display_from_root(path: str, search_root: Path) -> str:
+    """A path as the picker shows it: from the repo's root, else from home."""
+    if path.startswith(str(search_root) + os.sep):
+        return os.path.relpath(path, search_root)
+    return display_path(Path(path))
 
 
 # --------------------------------------------------------------------------- #
@@ -1753,7 +1860,7 @@ class TranscriptPaths:
             if path.endswith("/" + relative) and os.path.exists(path):
                 return path
         if "/" in relative:
-            for root in self._repo_roots():
+            for root in self.repo_roots():
                 candidate = os.path.join(root, relative)
                 if os.path.exists(candidate):
                     return candidate
@@ -1777,9 +1884,11 @@ class TranscriptPaths:
         for path in self._paths:
             self._by_name.setdefault(os.path.basename(path), []).append(path)
 
-    def _repo_roots(self) -> list[str]:
+    def repo_roots(self) -> list[str]:
         """The repos the mentioned paths are in, latest first."""
         if self._roots is None:
+            if self._by_name is None:
+                self._load()
             seen: dict[str, str | None] = {}
 
             def root_of(folder: str) -> str | None:
@@ -2149,6 +2258,7 @@ def _run_tv(
     sort: str = "appearance",
     cwd: Path | None = None,
     preview: bool = True,
+    channel: str = "",
 ) -> PickerResult | None:
     input_lines = [candidate for candidate in candidates if candidate.strip()]
     if not input_lines:
@@ -2205,7 +2315,7 @@ def _run_tv(
                 command.extend(["--preview-footer", NVIM_ANNOTATOR_FOOTER])
         else:
             command.append("--no-preview")
-        command.append(f"termscope-{sort}")
+        command.append(channel or f"termscope-{sort}")
 
         try:
             result = subprocess.run(
@@ -2294,6 +2404,17 @@ def run_tv_full_repo(
         ("ctrl-o", "ctrl-y"),
         sort=sort,
         cwd=search_root,
+    )
+
+
+def run_tv_files(candidates: list[str], search_root: Path) -> PickerResult | None:
+    """Files the agent touched, then the repo's. Typing ranks them by match."""
+    return _run_tv(
+        candidates,
+        f"Files — {display_path(search_root)}",
+        ("ctrl-o", "ctrl-y"),
+        cwd=search_root,
+        channel="termscope-files",
     )
 
 
@@ -2876,25 +2997,63 @@ def cmd_links(args: argparse.Namespace) -> None:
     open_url(selection)
 
 
-def cmd_last_reply(args: argparse.Namespace) -> None:
-    """Open the last reply of the tab's agent in nvim, where it can be commented on.
-
-    The source pane's own agent; from another pane (the sidebar, a shell), the
-    agent in the tab whose transcript changed last.
-    """
-    pane_path = Path(args.pane_path)
-    pane_id = args.pane_id
-    backend = choose_backend(args.multiplexer, pane_id)
-
+def tab_transcript(backend: MultiplexerBackend, pane_id: str) -> Path | None:
+    """The transcript of the source pane's own agent; from another pane (the
+    sidebar, a shell), of the agent in the tab whose transcript changed last."""
     found = [
         (block, path)
         for block, session in backend.agent_sessions(pane_id)
         if (path := agent_transcript_path(session))
     ]
     own = [path for block, path in found if block == pane_id]
-    transcript = own[0] if own else max(
+    return own[0] if own else max(
         (path for _, path in found), key=lambda p: p.stat().st_mtime, default=None
     )
+
+
+def cmd_files(args: argparse.Namespace) -> None:
+    """Pick from the files the tab's agent touched, then every file in the repo."""
+    pane_path = Path(args.pane_path)
+    pane_id = args.pane_id
+    backend = choose_backend(args.multiplexer, pane_id)
+    source = resolve_source_pane_path(pane_path, pane_id, backend)
+    search_root = find_search_root(source)
+
+    transcript = tab_transcript(backend, pane_id)
+    touched = [
+        display_from_root(p, search_root) for p in touched_files(transcript, source, search_root)
+    ]
+    repo = sorted(p for p in list_repo_files(search_root, FILES_REPO_LIMIT) if not p.endswith("/"))
+    candidates = list(dict.fromkeys([*touched, *repo]))
+    log_event(
+        "files_start", pane_id=pane_id, transcript=str(transcript), search_root=str(search_root),
+        touched_count=len(touched), candidate_count=len(candidates), backend=backend.name,
+    )
+    if not candidates:
+        show_message(f"termscope: no files found in {display_path(search_root)}", backend)
+        sys.exit(1)
+
+    result = run_tv_files(candidates, search_root)
+    if result is None or not result.selection:
+        return
+    mode = {"ctrl-o": "default", "ctrl-y": "annotate"}.get(result.key or "", "nvim")
+    # The pane may be in a subfolder with a file of the same relative path.
+    selection = str(search_root / Path(result.selection).expanduser())
+    state = DebugState(
+        pane_path=str(pane_path), pane_id=pane_id, source_pane_path=str(source),
+        search_root=str(search_root), candidate_count=len(candidates),
+        key=result.key, selection=result.selection,
+    )
+    _open_target(mode, selection, source, pane_id, search_root, state=state, backend=backend)
+
+
+def cmd_last_reply(args: argparse.Namespace) -> None:
+    """Open the last reply of the tab's agent in nvim, where it can be commented on."""
+    pane_path = Path(args.pane_path)
+    pane_id = args.pane_id
+    backend = choose_backend(args.multiplexer, pane_id)
+
+    transcript = tab_transcript(backend, pane_id)
     reply = last_reply(transcript) if transcript else ""
     log_event("last_reply", pane_id=pane_id, transcript=str(transcript), length=len(reply))
     if not reply:
@@ -3009,6 +3168,11 @@ def main() -> None:
     reply_parser.add_argument("--pane-id", required=True)
     reply_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "rex", "auto"], default="auto")
 
+    files_parser = subparsers.add_parser("files")
+    files_parser.add_argument("--pane-path", required=True)
+    files_parser.add_argument("--pane-id", required=True)
+    files_parser.add_argument("--multiplexer", choices=["tmux", "herdr", "rex", "auto"], default="auto")
+
     # Internal: the detached half of a folder pick with open_target = "sidebar".
     sidebar_folder_parser = subparsers.add_parser("sidebar-folder")
     sidebar_folder_parser.add_argument("--folder", required=True)
@@ -3039,6 +3203,8 @@ def main() -> None:
         cmd_links(args)
     elif args.command == "last-reply":
         cmd_last_reply(args)
+    elif args.command == "files":
+        cmd_files(args)
     elif args.command == "sidebar-folder":
         cmd_sidebar_folder(args)
     elif args.command == "sidebar-focus":

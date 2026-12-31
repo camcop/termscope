@@ -13,7 +13,7 @@ Herdr plugin that opens files and links already visible in the terminal viewport
 - Version source of truth: `version.txt`
 - Release Please version: `.release-please-manifest.json`
 - Install-time Television bootstrap: `scripts/install-dependencies.sh`
-- Television channels: `cable/termscope-appearance.toml`, `cable/termscope-alpha.toml`
+- Television channels: `cable/termscope-appearance.toml`, `cable/termscope-alpha.toml`, `cable/termscope-files.toml`
 - Tests: `tests/`
 - CI: `.github/workflows/ci.yml`
 
@@ -39,7 +39,7 @@ Then run the `Validate Herdr manifest` Python in `.github/workflows/ci.yml`. Tha
 - build command `sh scripts/install-dependencies.sh`
 - actions `open`, `open-links` and `last-reply`
 - popup panes `picker` and `link-picker` at 80% by 60%
-- `cable/termscope-*.toml` source command length 2, `no_sort` true, frecency false
+- `cable/termscope-*.toml` source command length 2, `no_sort` true (false for `termscope-files`), frecency false
 
 Manifest checks use stdlib `tomllib` (Python 3.11+).
 
