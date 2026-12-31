@@ -108,6 +108,10 @@ class MultiplexerBackend(ABC):
         """(pane id, agent session) for each agent in pane_id's tab, pane_id's own first."""
         return []
 
+    def hyperlinks(self) -> list[tuple[str, str]]:
+        """(title, address) of the terminal hyperlinks in the last capture, in order."""
+        return list(getattr(self, "_hyperlinks", []))
+
     def agent_transcripts(self) -> list[str]:
         """Transcripts read by the last capture, source pane's first."""
         return list(getattr(self, "_transcripts", []))
@@ -943,6 +947,12 @@ for _, id in ipairs(order) do
   })
   if r and r.content then
     local pane = { id = id, text = r.content }
+    -- The same screen with its escape codes, for the links behind titles.
+    local styled_ok, styled = pcall(rex.block.call, "com.superlogical.terminal", "format", {
+      block_id = id, format = "vt", trim = true, unwrap = true,
+      area = { from = { tag = "active", x = 0, y = 0 } },
+    })
+    if styled_ok and styled then pane.styled = styled.content end
     local ok, resume = pcall(rex.block.call, "com.superlogical.terminal",
       "program_resume_records", { block_id = id })
     for _, record in ipairs(ok and resume and resume.records or {}) do
@@ -997,13 +1007,17 @@ class RexBackend(MultiplexerBackend):
 
     def capture_pane_text(self, pane_id: str) -> str:
         self._transcripts = []
+        panes = self._tab_panes(pane_id)
+        self._hyperlinks = [
+            link for pane in panes for link in extract_hyperlinks(pane.get("styled") or "")
+        ]
         return "\n".join(
             self._rejoin_with_transcript(
                 pane["text"],
                 rex_agent_session(pane.get("program"), pane.get("command")),
                 pane.get("id"),
             )
-            for pane in self._tab_panes(pane_id)
+            for pane in panes
         )
 
     def agent_sessions(self, pane_id: str) -> list[tuple[str, dict]]:
@@ -1423,15 +1437,57 @@ def sort_items(items: dict[str, int], sort: str = "appearance") -> list[str]:
     ]
 
 
+# A terminal hyperlink (OSC 8) starts or, with no address, ends.
+OSC8_RE = re.compile(r"\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)")
+# A move right stands for blank cells.
+CURSOR_FORWARD_RE = re.compile(r"\x1b\[\d*C")
+
+
+def extract_hyperlinks(styled: str) -> list[tuple[str, str]]:
+    """(title, address) of each web link in terminal output, in order.
+
+    A program can show a link as a title only, as Claude Code does with a
+    Markdown link; the address is in an escape code. A title that wraps is
+    split into several links to one address, joined here.
+    """
+    links: list[tuple[str, str]] = []
+    parts = OSC8_RE.split(styled)  # text, address, text, address, ... text
+    gap = True  # text since the last link
+    for url, shown in zip(parts[1::2], parts[2::2]):
+        text = strip_ansi(CURSOR_FORWARD_RE.sub(" ", shown))
+        title = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", text).split())
+        if not url.startswith(("http://", "https://")):
+            gap = gap or bool(url or title)
+            continue
+        if links and links[-1][1] == url and not gap:
+            links[-1] = (f"{links[-1][0]} {title}".strip(), url)
+        else:
+            links.append((title, url))
+        gap = False
+    return links
+
+
+def link_titles(hyperlinks: list[tuple[str, str]]) -> dict[str, str]:
+    """The first title shown for each address, unless it is just the address."""
+    titles: dict[str, str] = {}
+    for title, url in hyperlinks:
+        if title and title not in url and not title.startswith(("http://", "https://")):
+            titles.setdefault(url, title)
+    return titles
+
+
 def extract_visible_links(
     screen_text: str,
     sort: str = "appearance",
     resolve_ref: Callable[[str | None, str | None, str], str | list[str] | None] | None = None,
+    hyperlinks: list[tuple[str, str]] | None = None,
 ) -> list[str]:
     """URLs on screen, in order. With ``resolve_ref``, issue/PR refs too.
 
     ``resolve_ref(owner, repo, number)`` turns a ``#12`` / ``repo#12`` /
     ``owner/repo#12`` ref into a URL, several candidate URLs, or None to drop it.
+    ``hyperlinks`` are links whose address isn't in the text; each is placed at
+    the line that shows its title.
     """
     raw_lines = screen_text.splitlines()
     matches: dict[str, int] = {}
@@ -1455,6 +1511,12 @@ def extract_visible_links(
                 urls = resolve_ref(owner, repo, number) or []
                 for url in [urls] if isinstance(urls, str) else urls:
                     add(url, i)
+
+    at = 0
+    for title, url in hyperlinks or []:
+        # Both are in screen order. A wrapped title is on no single line.
+        at = next((i for i in range(at, len(raw_lines)) if title and title in raw_lines[i]), at)
+        matches[url] = min(at, matches.get(url, at))
 
     return sort_items(matches, sort)
 
@@ -1654,11 +1716,13 @@ def forge_ref_resolver(
     return resolve
 
 
-def merge_link_candidates(candidates: list[str], screen_text: str) -> list[str]:
+def merge_link_candidates(
+    candidates: list[str], screen_text: str, hyperlinks: list[tuple[str, str]] | None = None
+) -> list[str]:
     """Append visible URLs so one picker lists paths and links together."""
     return candidates + [
         link
-        for link in extract_visible_links(screen_text, sort="appearance")
+        for link in extract_visible_links(screen_text, sort="appearance", hyperlinks=hyperlinks)
         if link not in candidates
     ]
 
@@ -1747,8 +1811,11 @@ def _touched_in_record(record: object) -> list[str]:
 
 def _record_time(record: object) -> float:
     stamp = record.get("timestamp") if isinstance(record, dict) else None
+    if not isinstance(stamp, str):
+        return 0.0
     try:
-        return datetime.fromisoformat(stamp).timestamp() if isinstance(stamp, str) else 0.0
+        # Python before 3.11, as macOS has, doesn't take the Z.
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return 0.0
 
@@ -2134,12 +2201,22 @@ def decode_candidate(encoded: str) -> str:
         raise ValueError("invalid Television candidate id") from exc
 
 
-def _write_candidate_file(path: Path, candidates: list[str]) -> None:
-    records = [f"{encode_candidate(candidate)}\t{candidate}" for candidate in candidates]
+def _write_candidate_file(
+    path: Path, candidates: list[str], titles: dict[str, str] | None = None
+) -> None:
+    records = [
+        f"{encode_candidate(candidate)}\t{_with_title(candidate, titles)}"
+        for candidate in candidates
+    ]
     content = "\n".join(records)
     if records:
         content += "\n"
     path.write_text(content, encoding="utf-8")
+
+
+def _with_title(candidate: str, titles: dict[str, str] | None) -> str:
+    title = (titles or {}).get(candidate)
+    return f"{title}  {candidate}" if title else candidate
 
 
 def _picker_error(message: str) -> None:
@@ -2259,6 +2336,7 @@ def _run_tv(
     cwd: Path | None = None,
     preview: bool = True,
     channel: str = "",
+    titles: dict[str, str] | None = None,
 ) -> PickerResult | None:
     input_lines = [candidate for candidate in candidates if candidate.strip()]
     if not input_lines:
@@ -2277,8 +2355,9 @@ def _run_tv(
         temp_path = Path(temp_dir)
         appearance_path = temp_path / "appearance.txt"
         alpha_path = temp_path / "alpha.txt"
-        _write_candidate_file(appearance_path, input_lines)
-        _write_candidate_file(alpha_path, sorted(input_lines, key=str.lower))
+        _write_candidate_file(appearance_path, input_lines, titles)
+        by_name = sorted(input_lines, key=lambda c: _with_title(c, titles).lower())
+        _write_candidate_file(alpha_path, by_name, titles)
 
         env = os.environ.copy()
         television_path = Path(television)
@@ -2360,7 +2439,10 @@ def display_path(path: Path) -> str:
 
 
 def run_tv_visible(
-    candidates: list[str], search_root: Path, sort: str = "appearance"
+    candidates: list[str],
+    search_root: Path,
+    sort: str = "appearance",
+    titles: dict[str, str] | None = None,
 ) -> PickerResult | None:
     return _run_tv(
         candidates,
@@ -2368,11 +2450,15 @@ def run_tv_visible(
         ("ctrl-o", "ctrl-y"),
         sort=sort,
         cwd=search_root,
+        titles=titles,
     )
 
 
 def run_tv_links(
-    candidates: list[str], pane_path: Path, sort: str = "appearance"
+    candidates: list[str],
+    pane_path: Path,
+    sort: str = "appearance",
+    titles: dict[str, str] | None = None,
 ) -> PickerResult | None:
     return _run_tv(
         candidates,
@@ -2381,6 +2467,7 @@ def run_tv_links(
         sort=sort,
         cwd=pane_path,
         preview=False,
+        titles=titles,
     )
 
 
@@ -2392,7 +2479,10 @@ def sort_file_list(files: list[str], sort: str = "appearance") -> list[str]:
 
 
 def run_tv_full_repo(
-    search_root: Path, sort: str = "appearance", prepend: list[str] | None = None
+    search_root: Path,
+    sort: str = "appearance",
+    prepend: list[str] | None = None,
+    titles: dict[str, str] | None = None,
 ) -> PickerResult | None:
     """Show all repo files when no visible file exists; visible URLs stay listed first."""
     candidates = (prepend or []) + list_repo_files(search_root)
@@ -2404,6 +2494,7 @@ def run_tv_full_repo(
         ("ctrl-o", "ctrl-y"),
         sort=sort,
         cwd=search_root,
+        titles=titles,
     )
 
 
@@ -2790,7 +2881,9 @@ def cmd_pick(args: argparse.Namespace) -> None:
         screen_text, repo_paths, search_root, source_pane_path, sort="appearance",
         transcripts=backend.agent_transcripts(),
     )
-    candidates = merge_link_candidates(file_candidates, screen_text)
+    hyperlinks = backend.hyperlinks()
+    titles = link_titles(hyperlinks)
+    candidates = merge_link_candidates(file_candidates, screen_text, hyperlinks)
     links = candidates[len(file_candidates):]
 
     state = DebugState(
@@ -2840,14 +2933,14 @@ def cmd_pick(args: argparse.Namespace) -> None:
     if visible_empty:
         # No visible files — fall back to full repo listing so the picker
         # is never empty.
-        picker_result = run_tv_full_repo(search_root, sort=sort, prepend=links)
+        picker_result = run_tv_full_repo(search_root, sort=sort, prepend=links, titles=titles)
         if picker_result is None:
             show_message("No files found in repo", backend)
             log_event("pick_empty_repo", pane_id=pane_id)
             debug_dump(state)
             return
     else:
-        picker_result = run_tv_visible(real_candidates, search_root, sort=sort)
+        picker_result = run_tv_visible(real_candidates, search_root, sort=sort, titles=titles)
 
     if picker_result is None:
         log_event("pick_cancel_or_empty", pane_id=pane_id, candidate_count=len(real_candidates))
@@ -2932,7 +3025,10 @@ def cmd_links(args: argparse.Namespace) -> None:
         if forge_refs_enabled()
         else None
     )
-    candidates = extract_visible_links(screen_text, sort="appearance", resolve_ref=resolver)
+    hyperlinks = backend.hyperlinks()
+    candidates = extract_visible_links(
+        screen_text, sort="appearance", resolve_ref=resolver, hyperlinks=hyperlinks
+    )
 
     state = DebugState(
         pane_path=str(pane_path),
@@ -2961,7 +3057,9 @@ def cmd_links(args: argparse.Namespace) -> None:
         backend=backend.name,
     )
 
-    picker_result = run_tv_links(real_candidates, pane_path, sort=sort)
+    picker_result = run_tv_links(
+        real_candidates, pane_path, sort=sort, titles=link_titles(hyperlinks)
+    )
     if picker_result is None:
         log_event("links_cancel_or_empty", pane_id=pane_id, candidate_count=len(real_candidates))
         debug_dump(state)
