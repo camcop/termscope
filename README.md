@@ -214,6 +214,10 @@ Link picker:
 | `Ctrl-Y` | Copy URL, or send OSC 52 to the terminal |
 | `Ctrl-S` | Cycle appearance order / alphabetical sort |
 
+In Rex, a link shown only as a title is listed too, as the title followed by its
+address, and you can search for either. Claude Code writes Markdown links this
+way. Rex keeps the address the program sent, so nothing is guessed.
+
 ### Files the agent touched
 
 `termscope files` lists the files the tab's agent read, wrote or edited, the

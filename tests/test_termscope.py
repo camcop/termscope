@@ -3308,6 +3308,56 @@ class TestLinkPickerCopy(unittest.TestCase):
         message.assert_not_called()
 
 
+class TestHyperlinks(unittest.TestCase):
+    """Links a program shows as a title, with the address in an escape code (OSC 8)."""
+
+    @staticmethod
+    def _link(url, text):
+        return f"\x1b]8;id=x;{url}\x1b\\{text}\x1b[0m\x1b]8;;\x1b\\"
+
+    def test_title_and_address(self):
+        styled = ("see " + self._link("https://a.example/x", "\x1b[38;5;12mTab\x1b[1CGroup Hotkeys") + ", a "
+                  + self._link("rex://session/1", "S1") + "\x1b]8;;https://b.example\x07B\x1b]8;;\x07")
+        self.assertEqual(tfp.extract_hyperlinks(styled),
+                         [("Tab Group Hotkeys", "https://a.example/x"), ("B", "https://b.example")])
+
+    def test_wrapped_title_is_one_link_and_a_repeat_is_not(self):
+        url = "https://a.example"
+        wrapped = self._link(url, "Tab Group") + "\r\n  " + self._link(url, "Hotkeys")
+        self.assertEqual(tfp.extract_hyperlinks(wrapped), [("Tab Group Hotkeys", url)])
+        self.assertEqual(tfp.extract_hyperlinks(self._link(url, "one") + " and " + self._link(url, "two")),
+                         [("one", url), ("two", url)])
+
+    def test_titles_skip_an_address_shown_as_itself(self):
+        links = [("https://a.example/x", "https://a.example/x"), ("b.example", "https://b.example"),
+                 ("#12", "https://c.example/issues/12"), ("again", "https://c.example/issues/12")]
+        self.assertEqual(tfp.link_titles(links), {"https://c.example/issues/12": "#12"})
+
+    def test_listed_where_the_title_is(self):
+        screen = "https://first.example\nuse Auto Tabs here\nhttps://last.example"
+        self.assertEqual(
+            tfp.extract_visible_links(screen, hyperlinks=[("Auto Tabs", "https://mid.example/a),"),
+                                                         ("https://last.example", "https://last.example")]),
+            ["https://first.example", "https://mid.example/a),", "https://last.example"])
+
+    def test_rex_capture_keeps_them(self):
+        backend = tfp.RexBackend()
+        panes = [{"id": "block:a", "text": "Docs", "styled": self._link("https://a.example", "Docs")},
+                 {"id": "block:b", "text": "plain"}]
+        with patch.object(backend, "_tab_panes", return_value=panes):
+            self.assertEqual(backend.capture_pane_text("block:a"), "Docs\nplain")
+        self.assertEqual(backend.hyperlinks(), [("Docs", "https://a.example")])
+        self.assertEqual(tfp.TmuxBackend().hyperlinks(), [])
+
+    def test_picker_shows_the_title_and_returns_the_address(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "c.txt"
+            tfp._write_candidate_file(path, ["https://a.example"], {"https://a.example": "Docs"})
+            encoded, shown = path.read_text().rstrip("\n").split("\t")
+        self.assertEqual(shown, "Docs  https://a.example")
+        self.assertEqual(tfp.decode_candidate(encoded), "https://a.example")
+
+
 class TestFilesPicker(unittest.TestCase):
     """Files the agent touched, from its transcript and git, then the repo's."""
 
