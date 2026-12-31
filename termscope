@@ -1811,8 +1811,11 @@ def _touched_in_record(record: object) -> list[str]:
 
 def _record_time(record: object) -> float:
     stamp = record.get("timestamp") if isinstance(record, dict) else None
+    if not isinstance(stamp, str):
+        return 0.0
     try:
-        return datetime.fromisoformat(stamp).timestamp() if isinstance(stamp, str) else 0.0
+        # Python before 3.11, as macOS has, doesn't take the Z.
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return 0.0
 
